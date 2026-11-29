@@ -1,5 +1,11 @@
 """
 ingest.py  -  Reads the FF / GF daily production workbooks and NEVER fails silently.
+Upgrades:
+- Fallback across duplicate/variant date tabs if the first tab is corrupted (e.g. broken Excel AutoFilter)
+- Captures rejection-only rows (6A) and blank-MC planning rows flagged cleanly in Data Health (7A)
+- Full reconciliation table with Diff & Check columns (fixes Data Health KeyError)
+- Accepts corrections with or without signature so batch/single Data Health fixes always apply cleanly
+- Populates Sheets & Notes audit log
 """
 import io
 import json
@@ -15,7 +21,7 @@ from config import EXCEL_SIZES, SORTED_SIZES, get_size_from_position, resolve_ma
 ERROR, WARN, INFO = "Error", "Warning", "Info"
 
 _DATE_RE = re.compile(r"(?<!\d)(\d{1,2})[-/._\s](\d{1,2})[-/._\s](\d{4}|\d{2})(?!\d)")
-_QUARANTINE = ("util", "handover", "inventory", "inv", "pf", "rel", "sheet", "schedule", "need", "pet")
+_QUARANTINE = ("util", "handover", "inventory", "inv", "pf", "rel", "sheet", "schedule", "need", "pet", "inj")
 
 
 def _scan_names(names):
@@ -87,7 +93,10 @@ OVERRUN_MINOR_LIMIT = 13.0
 STRICT_NUM = ["A Good", "B Good", "CT", "Cavity", "Unit Wt"]
 SOFT_NUM = ["A Rej", "B Rej", "A Counter", "B Counter"]
 LEDGER_NUM = ["Demand", "Up to Prod", "Due Prev", "Due Present", "Last Day Prod"]
-_FIELD_OVERRIDE = {"A Good": "a_good", "B Good": "b_good", "CT": "ct", "Cavity": "cavity", "Unit Wt": "unit_wt", "A Rej": "a_rej", "B Rej": "b_rej"}
+_FIELD_OVERRIDE = {
+    "A Good": "a_good", "B Good": "b_good", "CT": "ct", "Cavity": "cavity",
+    "Unit Wt": "unit_wt", "A Rej": "a_rej", "B Rej": "b_rej",
+}
 
 
 def _read_sheet(xls, name):
@@ -148,8 +157,10 @@ def _canonicalize(df, sheet):
         notes.append((WARN, "Header", f"Tab '{sname}': 'Due' columns matched by fallback order"))
     if pres_i is None:
         notes.append((WARN, "Header", f"Tab '{sname}': present-due column not found"))
-    colmap_due = {"Due Prev": cols[prev_i] if prev_i is not None else None,
-                  "Due Present": cols[pres_i] if pres_i is not None else None}
+    colmap_due = {
+        "Due Prev": cols[prev_i] if prev_i is not None else None,
+        "Due Present": cols[pres_i] if pres_i is not None else None,
+    }
 
     missing_req = [c for c in REQUIRED if c not in colmap]
     if missing_req:
@@ -159,8 +170,10 @@ def _canonicalize(df, sheet):
 
     out = pd.DataFrame(index=df.index)
     out["Src Row"] = df["Src Row"].values
-    for c in ["MC SL", "Order Name", "Acc Code", "Item Name", "Unit Wt", "Cavity", "CT", "Demand", "Up to Prod",
-              "Last Day Prod", "A Good", "A Rej", "B Good", "B Rej"]:
+    for c in [
+        "MC SL", "Order Name", "Acc Code", "Item Name", "Unit Wt", "Cavity", "CT",
+        "Demand", "Up to Prod", "Last Day Prod", "A Good", "A Rej", "B Good", "B Rej",
+    ]:
         out[c] = df[colmap[c]] if c in colmap else np.nan
     for c in ["Due Prev", "Due Present"]:
         out[c] = df[colmap_due[c]] if colmap_due[c] is not None else np.nan
@@ -230,6 +243,8 @@ def _clean_acc(v):
 
 
 def derive_line_group(floor, mc):
+    if str(mc).strip().lower() in ("unassigned", "(blank)", ""):
+        return f"{floor} Unassigned"
     prefix = str(mc).strip().upper()[:1]
     if prefix in ("A", "B"):
         code = "Line A-B"
@@ -258,17 +273,33 @@ def suggest_machine_fix(df_all, bad_row_key):
     if df_all is None or df_all.empty or bad_row_key not in df_all["Row Key"].values:
         return "A1-160", "Low", "No historical data available"
     row = df_all[df_all["Row Key"] == bad_row_key].iloc[0]
-    order, item = row["Order Name"], row["Item Name"]
+    floor, order, item = row["Floor"], row["Order Name"], row["Item Name"]
     date_val = row["Date"]
-    history = df_all[(df_all["Order Name"] == order) & (df_all["Item Name"] == item) & (df_all["Resolved"] == True)]
+    history = df_all[
+        (df_all["Floor"] == floor)
+        & (df_all["Order Name"] == order)
+        & (df_all["Item Name"] == item)
+        & (df_all["Resolved"] == True)
+    ]
     if history.empty:
-        return "A1-160", "Low", "No other running instances of this order/item found"
+        history = df_all[
+            (df_all["Order Name"] == order)
+            & (df_all["Item Name"] == item)
+            & (df_all["Resolved"] == True)
+        ]
+    if history.empty:
+        return ("A1-160" if floor == "FF" else "A1-280TC"), "Low", "No other running instances of this order/item found"
     mc_counts = history["Machine"].value_counts()
     suggested_mc = mc_counts.index[0]
-    same_day_runs = df_all[(df_all["Date"] == date_val) & (df_all["Machine"] == suggested_mc) & (~df_all["Excluded"])]
+    same_day_runs = df_all[
+        (df_all["Floor"] == floor)
+        & (df_all["Date"] == date_val)
+        & (df_all["Machine"] == suggested_mc)
+        & (~df_all["Excluded"])
+    ]
     is_free = same_day_runs.empty or (same_day_runs["Total Good"].sum() == 0)
     confidence = "High" if (mc_counts.iloc[0] >= 3 and is_free) else "Medium"
-    reason = f"Ran this order/item on {mc_counts.iloc[0]} other day(s). Machine was {'free' if is_free in (True, 'Yes') else 'busy'} on {date_val}."
+    reason = f"Ran this order/item on {mc_counts.iloc[0]} other day(s). Machine was {'free' if is_free else 'busy'} on {date_val}."
     return suggested_mc, confidence, reason
 
 
@@ -295,19 +326,33 @@ def _process_sheet(raw, floor, dt, sheet, corr_rows):
     canon["Acc Code"] = canon["Acc Code"].map(_clean_acc)
 
     src_good = canon["A Good"].fillna(0) + canon["B Good"].fillna(0)
+    src_rej = canon["A Rej"].fillna(0) + canon["B Rej"].fillna(0)
     canon["Source Good"] = src_good
-    summary = canon["MC Raw"].fillna("").str.lower().str.match(r"^(sub\s*)?total|^grand")
+    canon["Source Rej"] = src_rej
+
+    summary = (
+        canon["MC Raw"].fillna("").str.lower().str.match(r"^(sub\s*)?total|^grand")
+        | canon["Order Name"].fillna("").str.lower().str.match(r"^(sub\s*)?total|^grand|^order\s*name$")
+    )
     identity = canon["MC Raw"].notna() | canon["Order Name"].notna() | canon["Item Name"].notna()
     sheet_good = float(src_good[~summary].sum())
 
-    entry = ~summary & ((canon["MC Raw"].notna() & canon["Order Name"].notna()) | (identity & (src_good != 0)))
+    # 6A + 7A: include normal entries, active good/rej rows, AND blank-MC planning rows with Order Name
+    entry = ~summary & (
+        canon["Order Name"].notna()
+        | (identity & ((src_good != 0) | (src_rej != 0)))
+    )
     ent = canon[entry].copy()
+    ent["Is Blank MC"] = ent["MC Raw"].isna()
     ent["Item Name"] = ent["Item Name"].fillna("(blank item)")
     ent["MC Raw"] = ent["MC Raw"].fillna("(blank)")
     ent["Order Name"] = ent["Order Name"].fillna("(blank)")
 
     ent, row_map = consolidate_chess_family_mold(ent)
     ent = ent.reset_index(drop=True)
+    if "Is Blank MC" not in ent.columns:
+        ent["Is Blank MC"] = ent["MC Raw"].eq("(blank)")
+
     flags_m = {}
     for sr, lst in flags.items():
         flags_m.setdefault(row_map.get(sr, sr), []).extend(lst)
@@ -328,28 +373,42 @@ def _process_sheet(raw, floor, dt, sheet, corr_rows):
         except (IndexError, ValueError):
             continue
         i = by_row.get(sr)
-        if i is None or ov.get("sig") != f"{ent.at[i, 'Order Name']}|{ent.at[i, 'Item Name']}":
+        if i is None:
+            stale.append(key)
+            continue
+        expected_sig = f"{ent.at[i, 'Order Name']}|{ent.at[i, 'Item Name']}"
+        if ov.get("sig") and ov.get("sig") != expected_sig:
             stale.append(key)
             continue
         applied.add(key)
         if ov.get("exclude"):
             ent.at[i, "Excluded"] = True
-        for k, col in [("ct", "CT"), ("cavity", "Cavity"), ("unit_wt", "Unit Wt"), ("a_good", "A Good"), ("b_good", "B Good"), ("a_rej", "A Rej"), ("b_rej", "B Rej")]:
+        for k, col in [
+            ("ct", "CT"), ("cavity", "Cavity"), ("unit_wt", "Unit Wt"),
+            ("a_good", "A Good"), ("b_good", "B Good"), ("a_rej", "A Rej"), ("b_rej", "B Rej"),
+        ]:
             if ov.get(k) is not None:
                 ent.at[i, col] = float(ov[k])
                 ent.at[i, "Edited"] = True
         if ov.get("mc_sl"):
             ent.at[i, "MC Used"] = str(ov["mc_sl"]).strip()
+            ent.at[i, "Is Blank MC"] = False
             ent.at[i, "Edited"] = True
 
     cache = {}
+
     def _res(raw_txt):
+        if raw_txt in ("(blank)", "Unassigned", ""):
+            return None
         if raw_txt not in cache:
             cache[raw_txt] = resolve_machine_info(raw_txt, floor)
         return cache[raw_txt]
 
     infos = ent["MC Used"].map(_res)
-    ent["Machine"] = [inf["position"] if inf else mu for inf, mu in zip(infos, ent["MC Used"])]
+    ent["Machine"] = [
+        inf["position"] if inf else ("Unassigned" if mu == "(blank)" else mu)
+        for inf, mu in zip(infos, ent["MC Used"])
+    ]
     ent["Resolved"] = [inf is not None for inf in infos]
     ent["MC Size"] = [machine_size(inf, mu) for inf, mu in zip(infos, ent["MC Used"])]
     ent["Line Group"] = [derive_line_group(floor, m) for m in ent["Machine"]]
@@ -373,13 +432,15 @@ def _process_sheet(raw, floor, dt, sheet, corr_rows):
 
     rec = pd.DataFrame({
         "Floor": floor, "Line Group": ent["Line Group"], "Date": date_str, "DateObj": dt,
-        "Machine": ent["Machine"], "MC SL": ent["Machine"], "MC SL Source": ent["MC Raw"], "MC Used": ent["MC Used"], "MC Size": ent["MC Size"],
+        "Machine": ent["Machine"], "MC SL": ent["Machine"], "MC SL Source": ent["MC Raw"],
+        "MC Used": ent["MC Used"], "MC Size": ent["MC Size"], "Is Blank MC": ent["Is Blank MC"].astype(bool),
         "Customer": ent["Order Name"].map(lambda o: o.split("-")[0].strip().upper() if "-" in o else o),
         "Order Name": ent["Order Name"], "Acc Code": ent["Acc Code"], "Item Name": ent["Item Name"],
         "Color": ent["Color"],
         "Demand Qty": ent["Demand"].fillna(0), "Up to Prod": ent["Up to Prod"].fillna(0),
         "Due Prod Prev": ent["Due Prev"].fillna(0), "Last Day Prod Col": ent["Last Day Prod"].fillna(0),
         "Due Prod Present": ent["Due Present"].fillna(0),
+        "Due Present Missing": ent["Due Present"].isna(),
         "Cavity": cav, "CT": ct, "Unit Wt (kg)": wt, "Unit Wt": wt, "STD Cap/Shift": std,
         "A Total": atot, "A Good": ag, "Shift A Good": ag, "Shift A Rej": ar, "Shift A Runtime": a_rt,
         "Shift A Prod Ton": ag * wt / 1000.0,
@@ -402,24 +463,34 @@ def _process_sheet(raw, floor, dt, sheet, corr_rows):
     for i in ent.index:
         if ex.at[i]:
             continue
-        sr = int(ent.at[i, "Src Row"])
-        prod = ent.at[i, "Source Good"] != 0 or tgood.at[i] != 0
-        if prod:
+        active_prod = (ent.at[i, "Source Good"] != 0) or (tgood.at[i] != 0) or (trej.at[i] != 0)
+        if active_prod:
             if ent.at[i, "MC Used"] == "(blank)":
-                emit(ERROR, "Machine name", i, "Machine (MC SL) is blank on a row with production")
+                emit(ERROR, "Machine name", i, "Machine (MC SL) is blank on a row with production/rejections")
             elif not ent.at[i, "Resolved"]:
                 emit(ERROR, "Machine name", i, f"'{ent.at[i, 'MC Used']}' is not in the {floor} machine master")
+            if tgood.at[i] > 0 and (ct.at[i] <= 0 or cav.at[i] <= 0):
+                emit(WARN, "Missing CT/Cavity", i, f"Active run missing CT ({ct.at[i]}) or Cavity ({cav.at[i]})")
+        elif bool(ent.at[i, "Is Blank MC"]):
+            emit(WARN, "Blank MC SL", i, "MC SL is blank on a zero-production planning row (excluded from machine KPIs)")
 
+    parsed_good = float(ent["Source Good"].sum())
+    final_good = float(tgood.sum())
+    diff = round(parsed_good - sheet_good, 2)
     recon = {
         "Floor": floor, "Date": date_str, "Sheet": sname, "Sheet Good": sheet_good,
-        "Parsed Good": float(ent["Source Good"].sum()),
+        "Parsed Good": parsed_good,
         "Excluded by you": float(ent.loc[ex, "Source Good"].sum()),
         "Edited by you": float((tgood[~ex] - ent.loc[~ex, "Source Good"]).sum()),
-        "Final Good": float(tgood.sum()),
+        "Final Good": final_good,
+        "Diff": diff,
+        "Check": "OK" if abs(diff) < 0.01 else "Mismatch",
         "Rows": int(len(ent)),
     }
-    return {"rec": rec, "issues": issues, "notes": notes, "matches": [], "recon": recon,
-            "applied": applied, "stale": stale}, notes
+    return {
+        "rec": rec, "issues": issues, "notes": notes, "matches": [], "recon": recon,
+        "applied": applied, "stale": stale,
+    }, notes
 
 
 def parse_floor(file_bytes, floor, year, month, last_day, corr_json="{}"):
@@ -432,12 +503,16 @@ def parse_floor(file_bytes, floor, year, month, last_day, corr_json="{}"):
     in_period = lambda r: r["date"] is not None and r["date"].year == year and r["date"].month == month
     by_day = {}
     for r in scan:
+        status_note = r["note"]
         if r["kind"] in ("date", "variant") and in_period(r):
             by_day.setdefault(r["date"].day, []).append(r)
-
-    def _load(rec_):
-        raw, _, rn = _read_sheet(xls, rec_["name"])
-        return raw, rn
+        elif r["kind"] == "invalid_date":
+            file_issues.append({"Severity": WARN, "Category": "Tab Name", "Floor": floor, "Date": "-", "Detail": status_note})
+        sheet_rows.append({
+            "Floor": floor, "Tab Name": str(r["name"]), "Kind": r["kind"],
+            "Parsed Date": r["date"].strftime("%d-%m-%Y") if r["date"] else "-",
+            "Note": status_note,
+        })
 
     for day in range(1, last_day + 1):
         dt = datetime(year, month, day)
@@ -446,25 +521,55 @@ def parse_floor(file_bytes, floor, year, month, last_day, corr_json="{}"):
         if not cands:
             cover.append({"Floor": floor, "Date": ds, "Sheet Used": "-", "Status": "Missing", "Entries": 0, "Good Pcs": 0.0})
             continue
-        used = cands[0]
-        try:
-            raw, rn = _load(used)
-        except Exception as e:
-            cover.append({"Floor": floor, "Date": ds, "Sheet Used": str(used["name"]).strip(), "Status": "Unreadable", "Entries": 0, "Good Pcs": 0.0})
-            continue
-        if raw is None:
-            cover.append({"Floor": floor, "Date": ds, "Sheet Used": str(used["name"]).strip(), "Status": "Unreadable", "Entries": 0, "Good Pcs": 0.0})
+
+        chosen_res = None
+        chosen_name = None
+        for cand in cands:
+            cname = str(cand["name"]).strip()
+            try:
+                raw, _, rn = _read_sheet(xls, cand["name"])
+            except Exception as e:
+                file_issues.append({
+                    "Severity": WARN, "Category": "Tab Read Fallback", "Floor": floor, "Date": ds,
+                    "Detail": f"Tab '{cname}' could not be read ({e}); trying fallback tab if available.",
+                })
+                continue
+            if raw is None:
+                for sev, cat, msg in rn:
+                    file_issues.append({"Severity": sev, "Category": cat, "Floor": floor, "Date": ds, "Detail": msg})
+                continue
+            res, notes = _process_sheet(raw, floor, dt, cand["name"], corr_rows)
+            if res is None:
+                for sev, cat, msg in notes:
+                    file_issues.append({"Severity": sev, "Category": cat, "Floor": floor, "Date": ds, "Detail": msg})
+                continue
+            chosen_res = res
+            chosen_name = cname
+            for sev, cat, msg in rn + notes:
+                if sev in (ERROR, WARN):
+                    file_issues.append({"Severity": sev, "Category": cat, "Floor": floor, "Date": ds, "Detail": msg})
+            break
+
+        if chosen_res is None:
+            cover.append({"Floor": floor, "Date": ds, "Sheet Used": str(cands[0]["name"]).strip(), "Status": "Unreadable", "Entries": 0, "Good Pcs": 0.0})
             continue
 
-        res, notes = _process_sheet(raw, floor, dt, used["name"], corr_rows)
-        if res is None:
-            cover.append({"Floor": floor, "Date": ds, "Sheet Used": str(used["name"]).strip(), "Status": "Unreadable", "Entries": 0, "Good Pcs": 0.0})
-            continue
-        records.append(res["rec"])
-        row_issues += res["issues"]
-        matches += res["matches"]
-        recons.append(res["recon"])
-        cover.append({"Floor": floor, "Date": ds, "Sheet Used": str(used["name"]).strip(), "Status": "OK", "Entries": int((res["rec"]["Total Good"] > 0).sum()), "Good Pcs": float(res["recon"]["Final Good"])})
+        if len(cands) > 1:
+            ignored = [str(c["name"]).strip() for c in cands if str(c["name"]).strip() != chosen_name]
+            file_issues.append({
+                "Severity": INFO, "Category": "Duplicate Date Tab", "Floor": floor, "Date": ds,
+                "Detail": f"Used cleanest readable tab '{chosen_name}'; skipped duplicate(s): {', '.join(ignored)}",
+            })
+
+        records.append(chosen_res["rec"])
+        row_issues += chosen_res["issues"]
+        matches += chosen_res["matches"]
+        recons.append(chosen_res["recon"])
+        active_cnt = int(((chosen_res["rec"]["Total Good"] > 0) | (chosen_res["rec"]["Total Rejections"] > 0)).sum())
+        cover.append({
+            "Floor": floor, "Date": ds, "Sheet Used": chosen_name, "Status": "OK",
+            "Entries": active_cnt, "Good Pcs": float(chosen_res["recon"]["Final Good"]),
+        })
 
     df = pd.concat(records, ignore_index=True) if records else pd.DataFrame()
     if not df.empty:
@@ -493,11 +598,13 @@ def _add_weighted_capacity(df):
     return df
 
 
-def build_health(results, period, corr_json="{}"):
+def build_health(results, period, corr_json="{}", extra_notes=None):
     corr = json.loads(corr_json) if corr_json else {}
     reviewed = corr.get("reviewed", {})
     rows = [r["row_issues"] for r in results.values() if not r["row_issues"].empty]
-    ri = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame(columns=["Key", "Severity", "Category", "Floor", "Date", "Sheet", "Src Row", "Machine", "Order", "Item", "Detail"])
+    ri = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame(
+        columns=["Key", "Severity", "Category", "Floor", "Date", "Sheet", "Src Row", "Machine", "Order", "Item", "Detail"]
+    )
     if not ri.empty:
         sig = ri.groupby("Key")["Category"].apply(lambda s: ";".join(sorted(set(s))))
         ri["Status"] = [("Reviewed" if reviewed.get(k) == sig[k] else "Open") for k in ri["Key"]]
@@ -506,7 +613,11 @@ def build_health(results, period, corr_json="{}"):
         ri["Status"], ri["Row Signature"] = [], []
 
     fi_parts = [r["file_issues"] for r in results.values() if not r["file_issues"].empty]
-    fi = pd.concat(fi_parts, ignore_index=True) if fi_parts else pd.DataFrame(columns=["Severity", "Category", "Floor", "Date", "Detail"])
+    if extra_notes:
+        fi_parts.append(pd.DataFrame(extra_notes))
+    fi = pd.concat(fi_parts, ignore_index=True) if fi_parts else pd.DataFrame(
+        columns=["Severity", "Category", "Floor", "Date", "Detail"]
+    )
     cov = pd.concat([r["coverage"] for r in results.values() if not r["coverage"].empty], ignore_index=True) if any(not r["coverage"].empty for r in results.values()) else pd.DataFrame()
     rc = pd.concat([r["recon"] for r in results.values() if not r["recon"].empty], ignore_index=True) if any(not r["recon"].empty for r in results.values()) else pd.DataFrame()
     sh = pd.concat([r["sheets"] for r in results.values() if not r["sheets"].empty], ignore_index=True) if any(not r["sheets"].empty for r in results.values()) else pd.DataFrame()
@@ -521,4 +632,7 @@ def build_health(results, period, corr_json="{}"):
         "rows_flagged": int(open_ri["Key"].nunique()) if not open_ri.empty else 0,
     }
     counts["open"] = counts["errors"] + counts["warnings"]
-    return {"row_issues": ri, "file_issues": fi, "coverage": cov, "recon": rc, "sheets": sh, "matches": mt, "counts": counts, "period": period}
+    return {
+        "row_issues": ri, "file_issues": fi, "coverage": cov, "recon": rc,
+        "sheets": sh, "matches": mt, "counts": counts, "period": period,
+    }
