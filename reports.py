@@ -1,32 +1,95 @@
 """
 reports.py  -  Pure-pandas summary calculations (no Streamlit).
 
-Consistent definitions used everywhere
-  * a machine is "running" on a day when its Total Good > 0
-  * CT / Cavity averages in Sub Total rows are runtime-weighted (same as the rows above them)
-  * the Sizewise tables always include an 'Other' row if a running machine has no known size,
-    so Sizewise totals always tie to Linewise totals
-  * an item's overall cavity is the MAX cavity used; CT is the CT of the latest run
+Implements:
+- 6A: Active/running definition = (Total Good > 0) | (Total Rejections > 0) | (Total Runtime (Hrs) > 0)
+- 7A: Zero-activity blank-MC planning rows excluded from MC/Line/Size KPIs, optional in Job Order Analysis
+- 4A: Mixed Machine postmortem breakdown helper
+- 5A: Full 61-machine Plant Matrix against MACHINE_MASTER (Active / Scrap Only / Idle)
+- 8A: Export orders grouped by (Order Name, Acc Code); Domestic/blank-Acc grouped by normalized (Item Name, Color)
+- 2C-Smart: Per-floor machine reconciliation (resolves aliases, drops 0-prod mold moves, detects demand absorption, sums true parallel splits)
+- 1A: Cross-floor sync (sums split FF+GF allocations; drops dead 0-prod floor transfers with audit note)
+- 3A: Rounded whole-piece demands/produced/due, negative due clamped to 0, accurate Done-on-<last producing date> status
+- M1: Master All-Job-Orders builder (Tab 1 All Order Items + Tab 2 Order Rollup)
 """
+import re
 import numpy as np
 import pandas as pd
 
-from config import EXCEL_SIZES
+from config import EXCEL_SIZES, MACHINE_MASTER
+
+_NON_EXPORT_RE = re.compile(
+    r"\b(domestic|corporate|pet\s*pc|c\.?s\.?|tel|hip|regular|reguler)\b",
+    re.IGNORECASE,
+)
 
 
 def running(df):
-    return df[df["Total Good"] > 0]
+    """6A: Active row if it has good output, rejections, or runtime."""
+    if df is None or df.empty:
+        return df
+    return df[
+        (df["Total Good"] > 0)
+        | (df["Total Rejections"] > 0)
+        | (df["Total Runtime (Hrs)"] > 0)
+    ]
+
+
+def machine_eligible(df):
+    """7A: Excludes zero-activity blank-MC planning rows from machine/line/size tables."""
+    if df is None or df.empty:
+        return df
+    if "Is Blank MC" not in df.columns:
+        return df
+    is_dead_blank = (
+        df["Is Blank MC"].fillna(False)
+        & (df["Total Good"] <= 0)
+        & (df["Total Rejections"] <= 0)
+        & (df["Total Runtime (Hrs)"] <= 0)
+    )
+    return df[~is_dead_blank]
 
 
 def _pct(num, den):
     return (num / den * 100.0) if den and den > 0 else 0.0
 
 
+def _norm_text(s):
+    if s is None or (not isinstance(s, str) and pd.isna(s)):
+        return ""
+    t = str(s).replace("\xa0", " ").lower().strip()
+    t = re.sub(r"[\s\-_]+", " ", t)
+    return t.strip()
+
+
+def _is_export_acc(order_name, acc_code):
+    acc = str(acc_code).strip()
+    if acc in ("", "-", "nan", "None", "0"):
+        return False
+    if _NON_EXPORT_RE.search(str(order_name)):
+        return False
+    return True
+
+
+def _item_group_key(order_name, acc_code, item_name, color):
+    """8A: Export orders with valid Acc Code group by (Order, Acc); Domestic/blank-Acc fall back to normalized (Item, Color)."""
+    if _is_export_acc(order_name, acc_code):
+        return ("ACC", str(order_name).strip(), str(acc_code).strip())
+    return ("ITEM", str(order_name).strip(), _norm_text(item_name), _norm_text(color))
+
+
+def _latest_sorted(grp):
+    return grp.sort_values(["DateObj", "Floor", "Src Row"], kind="stable")
+
+
 # ---------------------------------------------------------------------------
-# machine / line / size summaries
+# Machine / Line / Size summaries & Plant Matrix (5A) & Mixed Postmortem (4A)
 # ---------------------------------------------------------------------------
 def consolidate_daily_machines(df_day):
     """One row per Floor+Machine for the day, with runtime-weighted CT and cavity."""
+    df_day = machine_eligible(df_day)
+    if df_day.empty:
+        return pd.DataFrame()
     records = []
     for (floor_val, mc), group in df_day.groupby(["Floor", "Machine"]):
         orders = group["Order Name"].unique()
@@ -66,17 +129,134 @@ def consolidate_daily_machines(df_day):
             "Ach Pcs %": f"{_pct(tot_good, cap_pcs):.2f}%",
             "Ach Ton %": f"{_pct(prod_ton, cap_ton):.2f}%",
         })
-    return pd.DataFrame(records)
+    return pd.DataFrame(records).sort_values(["Floor", "Machine"], kind="stable").reset_index(drop=True)
+
+
+def build_mixed_breakdown(df_day_raw, selected_floor_mc=None):
+    """4A: Detailed run-by-run postmortem for mixed machines on the selected date."""
+    df_day = machine_eligible(df_day_raw)
+    if df_day.empty:
+        return pd.DataFrame()
+    counts = df_day.groupby(["Floor", "Machine"]).size()
+    mixed_pairs = set(counts[counts > 1].index)
+    if not mixed_pairs:
+        return pd.DataFrame()
+
+    mask = df_day.apply(lambda r: (r["Floor"], r["Machine"]) in mixed_pairs, axis=1)
+    sub = df_day[mask].copy()
+    if selected_floor_mc and selected_floor_mc != "ALL":
+        fl, mc = selected_floor_mc.split(" | ", 1)
+        sub = sub[(sub["Floor"] == fl) & (sub["Machine"] == mc)].copy()
+    if sub.empty:
+        return pd.DataFrame()
+
+    sub = sub.sort_values(["Floor", "Machine", "Src Row"], kind="stable")
+    return pd.DataFrame({
+        "Floor": sub["Floor"],
+        "Machine": sub["Machine"],
+        "Order Name": sub["Order Name"],
+        "Acc Code": sub["Acc Code"],
+        "Item Name": sub["Item Name"],
+        "Color": sub["Color"],
+        "Cavity": sub["Cavity"].round(2),
+        "CT": sub["CT"].round(2),
+        "Shift A Good": sub["Shift A Good"].round(2),
+        "Shift B Good": sub["Shift B Good"].round(2),
+        "Total Good": sub["Total Good"].round(2),
+        "Rejections": sub["Total Rejections"].round(2),
+        "Runtime (Hrs)": sub["Total Runtime (Hrs)"].round(2),
+        "Cap (Pcs)": sub["Weighted Cap Pcs"].round(2),
+        "Prod (Ton)": sub["Total Prod Ton"].round(2),
+    }).reset_index(drop=True)
+
+
+def build_plant_matrix(df_day_all, floor_choice="ALL FLOORS"):
+    """5A: Full 61-machine Plant Matrix (25 FF + 36 GF) showing Active / Scrap Only / Idle status."""
+    masters = [
+        m for m in MACHINE_MASTER
+        if floor_choice == "ALL FLOORS" or m["floor"] == floor_choice
+    ]
+    act = running(machine_eligible(df_day_all)) if df_day_all is not None and not df_day_all.empty else pd.DataFrame()
+
+    by_mc = {}
+    if not act.empty:
+        cons = consolidate_daily_machines(act)
+        for _, r in cons.iterrows():
+            by_mc[(r["Floor"], r["Machine"])] = r
+
+    rows = []
+    seen = set()
+    for m in masters:
+        key = (m["floor"], m["position"])
+        seen.add(key)
+        sz = next((s for s in sorted(EXCEL_SIZES, key=len, reverse=True) if s in m["position"].upper()), "Other")
+        if key in by_mc:
+            r = by_mc[key]
+            status = "🟢 Active" if r["Total Good"] > 0 else "🟡 Scrap Only"
+            rows.append({
+                "Floor": m["floor"],
+                "Line Group": r["Line Group"],
+                "Machine": m["position"],
+                "MC Size": sz,
+                "Status": status,
+                "Order Name": r["Order Name"],
+                "Item Name": r["Item Name"],
+                "Total Good": r["Total Good"],
+                "Rejections": r["Total Rejections"],
+                "Runtime (Hrs)": r["Total Runtime (Hrs)"],
+                "Prod (Ton)": r["Total Prod Ton"],
+                "Ach Pcs %": r["Ach Pcs %"],
+            })
+        else:
+            prefix = m["position"][:1].upper()
+            lg = f"{m['floor']} Line {'A-B' if prefix in ('A','B') else 'C-D' if prefix in ('C','D') else 'E-F' if prefix in ('E','F') else 'Other'}"
+            rows.append({
+                "Floor": m["floor"],
+                "Line Group": lg,
+                "Machine": m["position"],
+                "MC Size": sz,
+                "Status": "⚪ Idle",
+                "Order Name": "-",
+                "Item Name": "-",
+                "Total Good": 0.0,
+                "Rejections": 0.0,
+                "Runtime (Hrs)": 0.0,
+                "Prod (Ton)": 0.0,
+                "Ach Pcs %": "0.00%",
+            })
+
+    for key, r in by_mc.items():
+        if key not in seen:
+            rows.append({
+                "Floor": r["Floor"],
+                "Line Group": r["Line Group"],
+                "Machine": f"{r['Machine']} (Unregistered)",
+                "MC Size": r["MC Size"],
+                "Status": "🟢 Active" if r["Total Good"] > 0 else "🟡 Scrap Only",
+                "Order Name": r["Order Name"],
+                "Item Name": r["Item Name"],
+                "Total Good": r["Total Good"],
+                "Rejections": r["Total Rejections"],
+                "Runtime (Hrs)": r["Total Runtime (Hrs)"],
+                "Prod (Ton)": r["Total Prod Ton"],
+                "Ach Pcs %": r["Ach Pcs %"],
+            })
+
+    df_mat = pd.DataFrame(rows)
+    active_cnt = int(df_mat["Status"].str.contains("Active|Scrap").sum()) if not df_mat.empty else 0
+    return df_mat, active_cnt, len(masters)
 
 
 def _line_rows(df_subset, mtd):
+    df_subset = machine_eligible(df_subset)
+    if df_subset.empty:
+        return pd.DataFrame()
     records = []
     for lg, grp in df_subset.groupby("Line Group"):
         act = running(grp)
-        if mtd:
-            mc_qty = act.groupby("Date")["Machine"].nunique().sum()
-        else:
-            mc_qty = act["Machine"].nunique()
+        if act.empty:
+            continue
+        mc_qty = act.groupby("Date")["Machine"].nunique().sum() if mtd else act["Machine"].nunique()
         cap_pcs, prod_pcs = act["Weighted Cap Pcs"].sum(), act["Total Good"].sum()
         cap_ton, prod_ton = act["Weighted Cap Ton"].sum(), act["Total Prod Ton"].sum()
         records.append({
@@ -102,19 +282,26 @@ def compute_line_summary_mtd(df_subset):
 
 
 def compute_size_summary(df_subset, mode="daily"):
+    df_subset = machine_eligible(df_subset)
     records = []
     sizes = list(EXCEL_SIZES)
-    other_active = running(df_subset[~df_subset["MC Size"].isin(EXCEL_SIZES)])
+    other_active = running(df_subset[~df_subset["MC Size"].isin(EXCEL_SIZES)]) if not df_subset.empty else pd.DataFrame()
     if not other_active.empty:
         sizes.append("Other")
 
     for sz in sizes:
-        grp = df_subset[df_subset["MC Size"] == sz] if sz != "Other" else df_subset[~df_subset["MC Size"].isin(EXCEL_SIZES)]
+        grp = (
+            df_subset[df_subset["MC Size"] == sz]
+            if sz != "Other"
+            else df_subset[~df_subset["MC Size"].isin(EXCEL_SIZES)]
+        ) if not df_subset.empty else pd.DataFrame()
         act = running(grp)
         if act.empty:
-            records.append({"MC Size": sz, "MC QTY": 0, "CT Average": 0.0, "Run Hour Average": 0.0,
-                            "Total Cap (Pcs)": 0.0, "Total Prod (Pcs)": 0.0, "% OF Ach Pcs": "0.00%",
-                            "Cap (Ton)": 0.0, "Prod (Ton)": 0.0, "% OF Ach Ton": "0.00%"})
+            records.append({
+                "MC Size": sz, "MC QTY": 0, "CT Average": 0.0, "Run Hour Average": 0.0,
+                "Total Cap (Pcs)": 0.0, "Total Prod (Pcs)": 0.0, "% OF Ach Pcs": "0.00%",
+                "Cap (Ton)": 0.0, "Prod (Ton)": 0.0, "% OF Ach Ton": "0.00%",
+            })
             continue
         rt = act["Total Runtime (Hrs)"].sum()
         mc_qty = act.groupby("Date")["Machine"].nunique().sum() if mode == "as_of" else act["Machine"].nunique()
@@ -137,7 +324,7 @@ def compute_size_summary(df_subset, mode="daily"):
 
 
 # ---------------------------------------------------------------------------
-# Sub Total rows
+# Sub Total / Grand Total rows
 # ---------------------------------------------------------------------------
 _PCT_PAIRS = [
     ("% OF Ach Pcs", "Total Prod (Pcs)", "Total Cap (Pcs)"),
@@ -158,13 +345,13 @@ def _num(df, c):
     return pd.to_numeric(df[c], errors="coerce")
 
 
-def add_total_row(df, label_col, sum_cols, avg_cols, weight_col=None):
+def add_total_row(df, label_col, sum_cols, avg_cols, weight_col=None, label_text="Sub Total"):
     if df.empty:
         return df
     tot = {}
     for c in df.columns:
         if c == label_col:
-            tot[c] = "Sub Total"
+            tot[c] = label_text
         elif c in sum_cols:
             v = _num(df, c).sum()
             tot[c] = round(v, 2) if isinstance(v, (float, np.floating)) else v
@@ -180,164 +367,4 @@ def add_total_row(df, label_col, sum_cols, avg_cols, weight_col=None):
             tot[c] = "-"
     for pc, num_c, den_c in _PCT_PAIRS:
         if pc in df.columns and num_c in df.columns and den_c in df.columns:
-            tot[pc] = f"{_pct(_num(df, num_c).sum(), _num(df, den_c).sum()):.2f}%"
-    return pd.concat([df, pd.DataFrame([tot])], ignore_index=True)
-
-
-def add_size_total_row(df):
-    sums = ["MC QTY", "Total Cap (Pcs)", "Total Prod (Pcs)", "Cap (Ton)", "Prod (Ton)"]
-    out = add_total_row(df, "MC Size", sums, [])
-    if df.empty:
-        return out
-    qty = _num(df, "MC QTY")
-    hours = _num(df, "Run Hour Average") * qty
-    ct = _num(df, "CT Average")
-    out.loc[out.index[-1], "Run Hour Average"] = round(hours.sum() / qty.sum(), 2) if qty.sum() > 0 else 0.0
-    out.loc[out.index[-1], "CT Average"] = round((ct * hours).sum() / hours.sum(), 2) if hours.sum() > 0 else 0.0
-    return out
-
-
-# ---------------------------------------------------------------------------
-# Daily job-order view
-# ---------------------------------------------------------------------------
-def build_job_daily(df_day_raw):
-    records = []
-    for (cust, ord_name, acc), grp in df_day_raw.groupby(["Customer", "Order Name", "Acc Code"]):
-        good, ton = grp["Total Good"].sum(), grp["Total Prod Ton"].sum()
-        cap_ton, cap_pcs = grp["Weighted Cap Ton"].sum(), grp["Weighted Cap Pcs"].sum()
-        records.append({
-            "Customer": cust, "Order Name": ord_name, "Acc Code": acc,
-            "Item Name": grp["Item Name"].iloc[0] if grp["Item Name"].nunique() == 1 else "Mixed items",
-            "Demand Qty": grp["Demand Qty"].sum(),
-            "Total Good": good, "Total Prod Ton": round(ton, 2),
-            "Running Molds": grp["Machine"].nunique(),
-            "MC Positions": ", ".join(sorted(grp["Machine"].unique())),
-            "Daily Cap (Pcs)": round(cap_pcs, 2), "Daily Prod (Pcs)": round(good, 2),
-            "Daily Util (Pcs %)": f"{_pct(good, cap_pcs):.2f}%",
-            "Daily Cap (Ton)": round(cap_ton, 2), "Daily Prod (Ton)": round(ton, 2),
-            "Daily Util (Ton %)": f"{_pct(ton, cap_ton):.2f}%",
-            "Daily Runtime (Hrs)": round(grp["Total Runtime (Hrs)"].sum(), 2),
-        })
-    return pd.DataFrame(records)
-
-
-# ---------------------------------------------------------------------------
-# As-of job-order view (grouped by Item Name AND Color)
-# ---------------------------------------------------------------------------
-def _latest_sorted(grp):
-    return grp.sort_values(["DateObj", "Floor", "Src Row"], kind="stable")
-
-
-def _ledger_note(grp, last_date):
-    last = grp[grp["Date"] == last_date]
-    n = last["Due Prod Present"].round(2).nunique()
-    if n > 1:
-        return f"{len(last)} ledger lines on last date with {n} different due balances - last entry used"
-    return ""
-
-
-def build_job_mtd(df_mtd):
-    records = []
-    for (cust, ord_name, acc, item, color), grp in df_mtd.groupby(["Customer", "Order Name", "Acc Code", "Item Name", "Color"]):
-        g = _latest_sorted(grp)
-        latest = g.iloc[-1]
-        last_date = latest["Date"]
-        qty = latest["Demand Qty"] if latest["Demand Qty"] > 0 else g["Demand Qty"].max()
-        due = latest["Due Prod Present"]
-        as_of_prod = max(0.0, qty - due) if qty > 0 else g["Total Good"].sum()
-        last_runs = g[g["Date"] == last_date]
-        last_mcs = ", ".join(sorted(last_runs[last_runs["Total Good"] > 0]["Machine"].unique()))
-        last_out = last_runs["Last Day Prod Col"].sum()
-        last_cap = last_runs["Daily Cap Pcs"].sum()
-        pct = _pct(as_of_prod, qty)
-        records.append({
-            "Customer": cust, "Order Name": ord_name, "Acc Code": acc, "Item Name": item, "Color": color if pd.notna(color) else "-",
-            "Order Qty": qty, "Due Production": round(due, 2), "As of Production": round(as_of_prod, 2),
-            "As of %": f"{pct:.2f}%", "Last Run Date": last_date, "Last MC Assigned": last_mcs,
-            "Last Day Cap (Pcs)": round(last_cap, 2), "Last Day Output (Pcs)": round(last_out, 2),
-            "Last Day Util %": f"{_pct(last_out, last_cap):.2f}%",
-            "Total Prod Ton": round(g["Total Prod Ton"].sum(), 2),
-            "Total Runtime (Hrs)": round(g["Total Runtime (Hrs)"].sum(), 2),
-            "Is Completed": bool(due <= 0 or pct >= 100.0),
-            "Ledger Note": _ledger_note(g, last_date),
-        })
-    return pd.DataFrame(records)
-
-
-# ---------------------------------------------------------------------------
-# Job Order Analysis items (grouped by Item Name AND Color)
-# ---------------------------------------------------------------------------
-def build_order_items(df_order, order_name):
-    records = []
-    for (item, color), grp in df_order.groupby(["Item Name", "Color"]):
-        g = _latest_sorted(grp)
-        latest = g.iloc[-1]
-        demand = latest["Demand Qty"] if latest["Demand Qty"] > 0 else g["Demand Qty"].max()
-        due = latest["Due Prod Present"]
-        produced = max(0.0, demand - due) if demand > 0 else latest["Up to Prod"] + latest["Total Good"]
-        if due <= 0 and demand > 0:
-            status = f"Done on {latest['Date']}"
-        elif produced > 0:
-            status = "In Progress"
-        else:
-            status = "Not Started"
-        records.append({
-            "Job Order": order_name, "Acc Code": latest["Acc Code"], "Item Name": item, "Color": color if pd.notna(color) else "-",
-            "Demand Qty": demand, "Total Produced (Pcs)": produced, "Remaining Due": round(due, 2),
-            "Fulfillment %": f"{_pct(produced, demand):.2f}%", "Status": status,
-            "Last Run Date": latest["Date"], "Last MC Run": latest["Machine"],
-            "Total Produced (Ton)": round(g["Total Prod Ton"].sum(), 2),
-            "Total Runtime (Hrs)": round(g["Total Runtime (Hrs)"].sum(), 2),
-            "Unit Wt (kg)": latest["Unit Wt (kg)"],
-            "Cavity": g["Cavity"].max(),
-            "CT": latest["CT"],
-            "Ledger Note": _ledger_note(g, latest["Date"]),
-        })
-    return pd.DataFrame(records)
-
-
-def build_item_timeline(df_item_runs, target_demand):
-    records, cum_pcs, cum_ton = [], 0.0, 0.0
-    g = df_item_runs.sort_values(["DateObj", "Floor", "Src Row"], kind="stable")
-    for d_val, d_grp in g.groupby("Date", sort=False):
-        act = running(d_grp)
-        if act.empty:
-            continue
-        good, ton = act["Total Good"].sum(), act["Total Prod Ton"].sum()
-        cum_pcs += good
-        cum_ton += ton
-        rem = max(0.0, target_demand - cum_pcs) if target_demand > 0 else 0.0
-        if target_demand > 0 and cum_pcs >= target_demand:
-            status = f"Demand Done ({d_val})" if cum_pcs - good < target_demand else "Buffer / Over-run"
-        else:
-            status = "In Progress"
-        records.append({
-            "Date": d_val, "Floor": ", ".join(sorted(act["Floor"].unique())),
-            "Active Machines": ", ".join(sorted(act["Machine"].unique())),
-            "Shift A Good (Pcs)": act["Shift A Good"].sum(), "Shift B Good (Pcs)": act["Shift B Good"].sum(),
-            "Day Output (Pcs)": good, "Rejections (Pcs)": act["Total Rejections"].sum(),
-            "Day Output (Ton)": round(ton, 3), "Runtime (Hrs)": round(act["Total Runtime (Hrs)"].sum(), 2),
-            "Cumulative Output (Pcs)": cum_pcs, "Cumulative Output (Ton)": round(cum_ton, 2),
-            "Remaining Due (Pcs)": int(rem), "Status": status,
-        })
-    return pd.DataFrame(records)
-
-
-# ---------------------------------------------------------------------------
-# Display formatting
-# ---------------------------------------------------------------------------
-_INT_KEYS = ("good", "rej", "pcs", "qty", "production", "due", "output", "cap")
-
-
-def clean_and_format_dataframe(df):
-    out = df.copy()
-    for col in out.columns:
-        lc = col.lower()
-        if out[col].dtype in ("float64", "float32"):
-            if any(k in lc for k in _INT_KEYS):
-                out[col] = out[col].apply(lambda x: f"{int(round(x)):,}" if pd.notna(x) and str(x) != "-" else "-")
-            else:
-                out[col] = out[col].apply(lambda x: f"{x:.2f}" if pd.notna(x) and str(x) != "-" else "-")
-        elif out[col].dtype in ("int64", "int32"):
-            out[col] = out[col].apply(lambda x: f"{x:,}" if pd.notna(x) and str(x) != "-" else "-")
-    return out
+            tot[pc] = f"{_pct(_num(df, num_c).sum(), _num(df, den_c).sum()):.2f
