@@ -1,6 +1,7 @@
 # ============================================
 # PLASTIC-3 OPERATIONS CONSOLE  (FF + GF)
 # ============================================
+import hashlib
 import json
 import os
 from datetime import datetime
@@ -67,8 +68,16 @@ def go_health():
     st.session_state["nav_choice"] = HEALTH_NAV
 
 
+def compute_bytes_sig(floor_bytes_dict):
+    h = hashlib.md5()
+    for fl in sorted(floor_bytes_dict):
+        h.update(fl.encode("utf-8"))
+        h.update(floor_bytes_dict[fl])
+    return h.hexdigest()
+
+
 # ============================================
-# CACHED READERS
+# CACHED READERS & COMPUTE ENGINE
 # ============================================
 @st.cache_data(show_spinner="Scanning workbook tabs...")
 def cached_scan(file_bytes):
@@ -78,6 +87,45 @@ def cached_scan(file_bytes):
 @st.cache_data(show_spinner="Reading and validating production tabs...")
 def cached_parse(file_bytes, floor, year, month, last_day, corr_rows_json):
     return ingest.parse_floor(file_bytes, floor, year, month, last_day, corr_rows_json)
+
+
+@st.cache_data(show_spinner=False)
+def cached_all_orders_master(cache_key, _df_source):
+    return reports.build_all_orders_master(_df_source)
+
+
+@st.cache_data(show_spinner=False)
+def cached_m1_workbook(cache_key, quality_sig, _all_items, _all_rollup, _quality):
+    all_items_tot = reports.add_total_row(
+        _all_items,
+        "Item Name",
+        ["Demand Qty", "Total Produced (Pcs)", "Remaining Due", "Total Produced (Ton)", "Total Runtime (Hrs)"],
+        [],
+        label_text="Grand Total",
+    )
+    all_rollup_tot = reports.add_total_row(
+        _all_rollup,
+        "Job Order",
+        ["Items", "Demand Qty", "Total Produced (Pcs)", "Remaining Due", "Total Produced (Ton)", "Total Runtime (Hrs)"],
+        [],
+        label_text="Grand Total",
+    )
+    return exporter.build_master_job_orders_workbook(all_items_tot, all_rollup_tot, _quality)
+
+
+@st.cache_data(show_spinner=False)
+def cached_job_mtd(cache_key, as_of_date, _df_mtd_full):
+    return reports.build_job_mtd(_df_mtd_full)
+
+
+@st.cache_data(show_spinner=False)
+def cached_master_details(cache_key, quality_sig, _df_curr, _quality):
+    return exporter.build_master_workbook(_df_curr, _quality)
+
+
+@st.cache_data(show_spinner=False)
+def cached_excel_bytes(df_clean, quality_sig, _quality):
+    return exporter.convert_df_to_excel_bytes(df_clean, _quality)
 
 
 # ============================================
@@ -106,6 +154,10 @@ def column_visibility_selector(df, key_prefix="", default_visible_cols=None):
     return chosen or initial or all_cols
 
 
+def xl(df):
+    return cached_excel_bytes(df, QUALITY_SIG, QUALITY)
+
+
 def render_table(df_tot, key, dl_label, dl_name, default_cols=None, selector_slot=None):
     if selector_slot is not None:
         with selector_slot:
@@ -119,10 +171,6 @@ def render_table(df_tot, key, dl_label, dl_name, default_cols=None, selector_slo
     versioned_dl_name = f"Plastic3_{floor_choice}_{date_tag}_{dl_name}"
     st.download_button(dl_label, xl(clean), versioned_dl_name, XLSX_MIME, key=f"dl_{key}")
     return clean
-
-
-def xl(df):
-    return exporter.convert_df_to_excel_bytes(df, QUALITY)
 
 
 def search_filter(df, term):
@@ -213,10 +261,11 @@ if period is None:
     change_files_button("fatal")
     st.stop()
 
+corr_rows_sig = corr_rows_only()
 results = {}
 for fl in scans:
     try:
-        results[fl] = cached_parse(floor_bytes[fl], fl, period["year"], period["month"], period["last_day"], corr_rows_only())
+        results[fl] = cached_parse(floor_bytes[fl], fl, period["year"], period["month"], period["last_day"], corr_rows_sig)
     except Exception as e:
         st.error(f"❌ **{fl} file failed while reading:** {e}.")
 
@@ -238,6 +287,8 @@ df_data_raw = df_data_with_blank_mc[~df_data_with_blank_mc["Blank MC"]].copy()
 st.session_state["df_data_raw"] = df_data_raw
 st.session_state["health"] = health
 st.session_state["dashboard_ready"] = True
+
+DATA_SIG = compute_bytes_sig(floor_bytes)
 
 # ============================================
 # SIDEBAR
@@ -315,6 +366,14 @@ df_curr_with_blank = df_data_with_blank_mc if floor_choice == "ALL FLOORS" else 
 # 6A: Active runs include Good > 0 OR Rejections > 0 OR Runtime > 0
 df_active = reports.running(df_curr).copy() if hide_zero_runs else df_curr.copy()
 QUALITY = exporter.quality_pack(health, floor_choice)
+QUALITY_SIG = (
+    floor_choice,
+    period["label"],
+    health["counts"]["errors"],
+    health["counts"]["warnings"],
+    health["counts"]["reviewed"],
+)
+BASE_CACHE_KEY = (DATA_SIG, corr_rows_sig, floor_choice)
 
 # ============================================
 # MODULE: DAILY DATA
@@ -516,7 +575,7 @@ elif nav_choice == "📊 As of Data (MTD)":
 
     elif mtd_mode == "📦 Job-Order Wise":
         st.markdown(f"### 📦 Master Order Completion Summary (As of {as_of_date})")
-        df_job = reports.build_job_mtd(df_mtd_full)
+        df_job = cached_job_mtd(BASE_CACHE_KEY, as_of_date, df_mtd_full)
         if df_job.empty:
             st.info("No active or completed job orders logged.")
         else:
@@ -556,9 +615,10 @@ elif nav_choice == "📦 Job Order Analysis":
         )
 
     df_jo_source = df_curr_with_blank if include_blank_mc else df_curr
+    jo_cache_key = (BASE_CACHE_KEY, include_blank_mc)
 
-    # M1: Master Job Order Excel Export (All Orders Combined — 2 Tabs + Data Quality)
-    all_items_m1, all_rollup_m1 = reports.build_all_orders_master(df_jo_source)
+    # M1: Cached Master Job Order Export (runs once per upload/filter — 0s on dropdown changes)
+    all_items_m1, all_rollup_m1 = cached_all_orders_master(jo_cache_key, df_jo_source)
     if not all_items_m1.empty:
         with st.container():
             m_c1, m_c2 = st.columns([2.8, 1.6], vertical_alignment="center")
@@ -570,21 +630,7 @@ elif nav_choice == "📦 Job Order Analysis":
                     f"Remaining Due: **{int(all_items_m1['Remaining Due'].sum()):,} Pcs**"
                 )
             with m_c2:
-                all_items_tot = reports.add_total_row(
-                    all_items_m1,
-                    "Item Name",
-                    ["Demand Qty", "Total Produced (Pcs)", "Remaining Due", "Total Produced (Ton)", "Total Runtime (Hrs)"],
-                    [],
-                    label_text="Grand Total",
-                )
-                all_rollup_tot = reports.add_total_row(
-                    all_rollup_m1,
-                    "Job Order",
-                    ["Items", "Demand Qty", "Total Produced (Pcs)", "Remaining Due", "Total Produced (Ton)", "Total Runtime (Hrs)"],
-                    [],
-                    label_text="Grand Total",
-                )
-                m1_bytes = exporter.build_master_job_orders_workbook(all_items_tot, all_rollup_tot, QUALITY)
+                m1_bytes = cached_m1_workbook(jo_cache_key, QUALITY_SIG, all_items_m1, all_rollup_m1, QUALITY)
                 date_tag = datetime.now().strftime("%Y%m%d_%H%M")
                 st.download_button(
                     "📥 Export Master Job Orders — All Orders (.xlsx)",
@@ -720,23 +766,26 @@ elif nav_choice == "🌗 Shiftwise Data":
         st.markdown("#### 📱 Shift-Handover WhatsApp Brief Generator")
         st.caption("Copy-paste this formatted brief directly into the plant supervisor WhatsApp group.")
         wa_dates = sort_dates(df_curr["Date"].unique())
-        sel_shift_date = st.selectbox(
-            "Select Date for WhatsApp Brief:",
-            wa_dates,
-            index=len(wa_dates) - 1 if wa_dates else 0,
-            key="brief_date",
-        )
-        df_brief = df_curr[df_curr["Date"] == sel_shift_date]
-        df_brief_run = reports.running(df_brief)
+        if not wa_dates:
+            st.info("No dates available for this floor view.")
+        else:
+            sel_shift_date = st.selectbox(
+                "Select Date for WhatsApp Brief:",
+                wa_dates,
+                index=len(wa_dates) - 1,
+                key="brief_date",
+            )
+            df_brief = df_curr[df_curr["Date"] == sel_shift_date]
+            df_brief_run = reports.running(df_brief)
 
-        s_a_ton = df_brief["Shift A Prod Ton"].sum()
-        s_b_ton = df_brief["Shift B Prod Ton"].sum()
-        s_a_pcs = df_brief["Shift A Good"].sum()
-        s_b_pcs = df_brief["Shift B Good"].sum()
-        tot_rej = df_brief["Total Rejections"].sum()
-        running_mcs = df_brief_run["Machine"].nunique()
+            s_a_ton = df_brief["Shift A Prod Ton"].sum()
+            s_b_ton = df_brief["Shift B Prod Ton"].sum()
+            s_a_pcs = df_brief["Shift A Good"].sum()
+            s_b_pcs = df_brief["Shift B Good"].sum()
+            tot_rej = df_brief["Total Rejections"].sum()
+            running_mcs = df_brief_run["Machine"].nunique()
 
-        whatsapp_text = f"""🏭 *PLASTIC-3 SHIFT PRODUCTION BRIEF*
+            whatsapp_text = f"""🏭 *PLASTIC-3 SHIFT PRODUCTION BRIEF*
 📅 *Date:* {sel_shift_date}
 🏢 *Floor:* {floor_choice}
 ⚙️ *Active Machines:* {running_mcs} MCs
@@ -754,7 +803,7 @@ elif nav_choice == "🌗 Shiftwise Data":
 
 _Generated via Plastic-3 Operations Console_"""
 
-        st.text_area("WhatsApp Message Preview (Select & Copy):", whatsapp_text, height=250)
+            st.text_area("WhatsApp Message Preview (Select & Copy):", whatsapp_text, height=250)
 
 # ============================================
 # MODULE: MONTHLY MASTER EXPORT
@@ -771,7 +820,7 @@ elif nav_choice == "📑 Monthly Master Export":
     c3.metric("Total Monthly Tonnage", f"{master['Total Prod Ton'].sum():.2f} Tons")
     st.divider()
 
-    xbytes, nrows = exporter.build_master_workbook(df_curr, QUALITY)
+    xbytes, nrows = cached_master_details(BASE_CACHE_KEY, QUALITY_SIG, df_curr, QUALITY)
     date_tag = datetime.now().strftime("%Y%m%d_%H%M")
     master_dl_name = f"Plastic3_{floor_choice}_{date_tag}_Monthly_Master_Details.xlsx"
     st.download_button("📥 Export Monthly Master Production (Details.xlsx)", xbytes, master_dl_name, XLSX_MIME, use_container_width=True)
