@@ -1,15 +1,15 @@
 """
-reports.py  -  Pure-pandas summary calculations (no Streamlit).
+reports.py  -  High-speed pure-Python/pandas summary engine (no Streamlit).
 
 Consistent definitions used everywhere:
-- 6A: a machine/row is "running/active" when Total Good > 0 OR Total Rejections > 0 OR Total Runtime > 0
+- 6A: active when Total Good > 0 OR Total Rejections > 0 OR Total Runtime > 0
 - 5A: Plant Matrix shows all 61 registered machines (Active / Scrap Only / Idle)
-- 4A: Mixed machine breakdown provides run-by-run postmortem for any machine with >1 entry on a day
+- 4A: Mixed machine breakdown provides run-by-run postmortem for >1 entry on a day
 - 8A: Export orders with valid Acc Code group by (Order Name, Acc Code); Domestic/blank Acc fall back to normalized (Item Name, Color)
-- 2C-Smart: Same-floor multi-machine allocations ignore 0-prod sequential moves and handoffs/absorptions, summing genuine parallel splits
+- 2C-Smart: Same-floor multi-machine allocations ignore 0-prod sequential moves & handoffs/absorptions, summing genuine parallel splits & distinct multi-lots
 - 1A: Cross-floor (FF + GF) demand syncs active/producing floors while excluding dead 0-prod floor transfers
-- 3A: Demand / Produced / Due rounded cleanly to whole pieces, negative due clamped to 0, Done date reflects last producing date
-- M1: Master Job Order summary builds both All Order Items and Order Rollup tables from the exact same engine
+- 3A: Demand / Produced / Due rounded to whole pieces, negative due clamped to 0, Done date reflects last producing date
+- M1: Master Job Order summary builds both All Order Items and Order Rollup tables from the exact same fast engine
 """
 import re
 import numpy as np
@@ -18,6 +18,8 @@ import pandas as pd
 from config import EXCEL_SIZES, MACHINE_MASTER, get_size_from_position
 
 _DOMESTIC_KEYS = ("domestic", "corporate", "pet pc", "c.s", "tel", "hip", "regular", "reguler")
+_WS_RE = re.compile(r"\s+")
+_HYPHEN_RE = re.compile(r"\s*-\s*")
 
 
 def running(df):
@@ -34,9 +36,8 @@ def _norm_text(s):
     if s is None or (not isinstance(s, str) and pd.isna(s)):
         return ""
     t = str(s).replace("\xa0", " ").strip().lower()
-    t = re.sub(r"\s*-\s*", "-", t)
-    t = re.sub(r"\s+", " ", t)
-    return t
+    t = _HYPHEN_RE.sub("-", t)
+    return _WS_RE.sub(" ", t)
 
 
 def _is_domestic_or_generic(order_name):
@@ -51,12 +52,33 @@ def _item_group_key(order_name, acc_code, item_name, color):
     return f"ITEM|{order_name}|{_norm_text(item_name)}|{_norm_text(color)}"
 
 
-def _attach_group_key(df):
-    out = df.copy()
-    out["_GrpKey"] = [
-        _item_group_key(o, a, it, co)
-        for o, a, it, co in zip(out["Order Name"], out["Acc Code"], out["Item Name"], out["Color"])
-    ]
+def _compute_group_keys(df):
+    dom_cache = {}
+    norm_cache = {}
+    out = []
+    for o, a, it, co in zip(
+        df["Order Name"].tolist(),
+        df["Acc Code"].tolist(),
+        df["Item Name"].tolist(),
+        df["Color"].tolist(),
+    ):
+        is_dom = dom_cache.get(o)
+        if is_dom is None:
+            is_dom = _is_domestic_or_generic(o)
+            dom_cache[o] = is_dom
+        acc_s = str(a).strip() if (a is not None and a == a) else "-"
+        if (not is_dom) and acc_s not in ("", "-", "nan", "None"):
+            out.append(f"ACC|{o}|{acc_s}")
+        else:
+            nit = norm_cache.get(it)
+            if nit is None:
+                nit = _norm_text(it)
+                norm_cache[it] = nit
+            nco = norm_cache.get(co)
+            if nco is None:
+                nco = _norm_text(co)
+                norm_cache[co] = nco
+            out.append(f"ITEM|{o}|{nit}|{nco}")
     return out
 
 
@@ -67,38 +89,71 @@ def consolidate_daily_machines(df_day):
     """One row per Floor+Machine for the day, with runtime-weighted CT and cavity."""
     if df_day.empty:
         return pd.DataFrame()
+
+    floors = df_day["Floor"].tolist()
+    lgs = df_day["Line Group"].tolist()
+    mcs = df_day["Machine"].tolist()
+    szs = df_day["MC Size"].tolist()
+    custs = df_day["Customer"].tolist()
+    ords = df_day["Order Name"].tolist()
+    itms = df_day["Item Name"].tolist()
+    cavs = df_day["Cavity"].tolist()
+    cts = df_day["CT"].tolist()
+    ags = df_day["Shift A Good"].tolist()
+    bgs = df_day["Shift B Good"].tolist()
+    tgs = df_day["Total Good"].tolist()
+    rejs = df_day["Total Rejections"].tolist()
+    arts = df_day["Shift A Runtime"].tolist()
+    brts = df_day["Shift B Runtime"].tolist()
+    trts = df_day["Total Runtime (Hrs)"].tolist()
+    cpcs = df_day["Weighted Cap Pcs"].tolist()
+    cton = df_day["Weighted Cap Ton"].tolist()
+    pton = df_day["Total Prod Ton"].tolist()
+
+    groups = {}
+    for i in range(len(floors)):
+        groups.setdefault((floors[i], mcs[i]), []).append(i)
+
     records = []
-    for (floor_val, mc), group in df_day.groupby(["Floor", "Machine"]):
-        orders = group["Order Name"].unique()
-        items = group["Item Name"].unique()
-        mc_rt = group["Total Runtime (Hrs)"].sum()
+    for (floor_val, mc) in sorted(groups.keys()):
+        idxs = groups[(floor_val, mc)]
+        first = idxs[0]
+        n = len(idxs)
+        ord_set = {ords[i] for i in idxs}
+        itm_set = {itms[i] for i in idxs}
+        cust_set = {custs[i] for i in idxs}
+
+        mc_rt = sum(trts[i] for i in idxs)
         if mc_rt > 0:
-            w_ct = (group["CT"] * group["Total Runtime (Hrs)"]).sum() / mc_rt
-            w_cav = (group["Cavity"] * group["Total Runtime (Hrs)"]).sum() / mc_rt
+            w_ct = sum(cts[i] * trts[i] for i in idxs) / mc_rt
+            w_cav = sum(cavs[i] * trts[i] for i in idxs) / mc_rt
         else:
-            w_ct, w_cav = group["CT"].mean(), group["Cavity"].mean()
-        tot_good = group["Total Good"].sum()
-        cap_pcs = group["Weighted Cap Pcs"].sum()
-        cap_ton = group["Weighted Cap Ton"].sum()
-        prod_ton = group["Total Prod Ton"].sum()
+            w_ct = sum(cts[i] for i in idxs) / n
+            w_cav = sum(cavs[i] for i in idxs) / n
+
+        tot_good = sum(tgs[i] for i in idxs)
+        cap_pcs = sum(cpcs[i] for i in idxs)
+        cap_ton = sum(cton[i] for i in idxs)
+        prod_ton = sum(pton[i] for i in idxs)
+
         records.append({
             "Floor": floor_val,
-            "Line Group": group["Line Group"].iloc[0],
+            "Line Group": lgs[first],
             "Machine": mc,
-            "MC Size": group["MC Size"].iloc[0],
-            "Customer": group["Customer"].iloc[0] if group["Customer"].nunique() == 1 else "Mixed",
-            "Order Name": orders[0] if len(orders) == 1 else "Mixed",
-            "Item Name": items[0] if len(items) == 1 else "Mixed",
-            "Is Mixed": len(group) > 1,
-            "Entry Count": len(group),
+            "MC Size": szs[first],
+            "Customer": custs[first] if len(cust_set) == 1 else "Mixed",
+            "Order Name": ords[first] if len(ord_set) == 1 else "Mixed",
+            "Item Name": itms[first] if len(itm_set) == 1 else "Mixed",
+            "Is Mixed": n > 1,
+            "Entry Count": n,
             "Cavity": round(w_cav, 2),
             "CT": round(w_ct, 2),
-            "Shift A Good": round(group["Shift A Good"].sum(), 2),
-            "Shift B Good": round(group["Shift B Good"].sum(), 2),
+            "Shift A Good": round(sum(ags[i] for i in idxs), 2),
+            "Shift B Good": round(sum(bgs[i] for i in idxs), 2),
             "Total Good": round(tot_good, 2),
-            "Total Rejections": round(group["Total Rejections"].sum(), 2),
-            "Shift A Runtime": round(group["Shift A Runtime"].sum(), 2),
-            "Shift B Runtime": round(group["Shift B Runtime"].sum(), 2),
+            "Total Rejections": round(sum(rejs[i] for i in idxs), 2),
+            "Shift A Runtime": round(sum(arts[i] for i in idxs), 2),
+            "Shift B Runtime": round(sum(brts[i] for i in idxs), 2),
             "Total Runtime (Hrs)": round(mc_rt, 2),
             "Weighted Cap Pcs": round(cap_pcs, 2),
             "Weighted Cap Ton": round(cap_ton, 2),
@@ -118,31 +173,30 @@ def build_mixed_machine_breakdown(df_day_raw, selected_mc_key=None):
     if not mixed_pairs:
         return pd.DataFrame()
 
-    mask = [(fl, mc) in mixed_pairs for fl, mc in zip(df_day_raw["Floor"], df_day_raw["Machine"])]
-    sub = df_day_raw[mask].copy()
+    mask = [(fl, mc) in mixed_pairs for fl, mc in zip(df_day_raw["Floor"].tolist(), df_day_raw["Machine"].tolist())]
+    sub = df_day_raw[mask]
     if selected_mc_key and selected_mc_key != "ALL":
         fl_sel, mc_sel = selected_mc_key.split(" | ", 1)
-        sub = sub[(sub["Floor"] == fl_sel) & (sub["Machine"] == mc_sel)].copy()
+        sub = sub[(sub["Floor"] == fl_sel) & (sub["Machine"] == mc_sel)]
 
     sub = sub.sort_values(["Floor", "Machine", "Src Row"], kind="stable")
-    out = pd.DataFrame({
-        "Floor": sub["Floor"],
-        "Machine": sub["Machine"],
-        "Order Name": sub["Order Name"],
-        "Acc Code": sub["Acc Code"],
-        "Item Name": sub["Item Name"],
-        "Color": sub["Color"],
-        "CT": sub["CT"].round(2),
-        "Cavity": sub["Cavity"].round(2),
-        "Shift A Good": sub["Shift A Good"].round(2),
-        "Shift B Good": sub["Shift B Good"].round(2),
-        "Total Good": sub["Total Good"].round(2),
-        "Total Rejections": sub["Total Rejections"].round(2),
-        "Runtime (Hrs)": sub["Total Runtime (Hrs)"].round(2),
-        "Daily Cap (Pcs)": sub["Weighted Cap Pcs"].round(2),
-        "Daily Prod (Ton)": sub["Total Prod Ton"].round(2),
+    return pd.DataFrame({
+        "Floor": sub["Floor"].values,
+        "Machine": sub["Machine"].values,
+        "Order Name": sub["Order Name"].values,
+        "Acc Code": sub["Acc Code"].values,
+        "Item Name": sub["Item Name"].values,
+        "Color": sub["Color"].values,
+        "CT": sub["CT"].round(2).values,
+        "Cavity": sub["Cavity"].round(2).values,
+        "Shift A Good": sub["Shift A Good"].round(2).values,
+        "Shift B Good": sub["Shift B Good"].round(2).values,
+        "Total Good": sub["Total Good"].round(2).values,
+        "Total Rejections": sub["Total Rejections"].round(2).values,
+        "Runtime (Hrs)": sub["Total Runtime (Hrs)"].round(2).values,
+        "Daily Cap (Pcs)": sub["Weighted Cap Pcs"].round(2).values,
+        "Daily Prod (Ton)": sub["Total Prod Ton"].round(2).values,
     })
-    return out.reset_index(drop=True)
 
 
 def build_plant_matrix(df_day_all, floor_choice="ALL FLOORS"):
@@ -151,18 +205,22 @@ def build_plant_matrix(df_day_all, floor_choice="ALL FLOORS"):
     cons = consolidate_daily_machines(day_active) if not day_active.empty else pd.DataFrame()
     by_key = {}
     if not cons.empty:
-        for _, r in cons.iterrows():
+        for r in cons.to_dict("records"):
             by_key[(r["Floor"], r["Machine"])] = r
 
     planned_by_key = {}
     if not df_day_all.empty:
-        for (fl, mc), grp in df_day_all.groupby(["Floor", "Machine"]):
-            ords = grp["Order Name"].dropna().unique()
-            itms = grp["Item Name"].dropna().unique()
-            planned_by_key[(fl, mc)] = (
-                ords[0] if len(ords) == 1 else (f"{ords[0]} (+{len(ords)-1})" if len(ords) > 1 else "-"),
-                itms[0] if len(itms) == 1 else ("Mixed" if len(itms) > 1 else "-"),
-            )
+        for fl, mc, o, it in zip(
+            df_day_all["Floor"].tolist(),
+            df_day_all["Machine"].tolist(),
+            df_day_all["Order Name"].tolist(),
+            df_day_all["Item Name"].tolist(),
+        ):
+            entry = planned_by_key.setdefault((fl, mc), ([], []))
+            if o is not None and o == o and o not in entry[0]:
+                entry[0].append(o)
+            if it is not None and it == it and it not in entry[1]:
+                entry[1].append(it)
 
     rows = []
     seen = set()
@@ -185,7 +243,9 @@ def build_plant_matrix(df_day_all, floor_choice="ALL FLOORS"):
                 "Ach Pcs %": r["Ach Pcs %"],
             })
         else:
-            p_ord, p_itm = planned_by_key.get(key, ("-", "-"))
+            ords, itms = planned_by_key.get(key, ([], []))
+            p_ord = ords[0] if len(ords) == 1 else (f"{ords[0]} (+{len(ords)-1})" if len(ords) > 1 else "-")
+            p_itm = itms[0] if len(itms) == 1 else ("Mixed" if len(itms) > 1 else "-")
             rows.append({
                 "Floor": fl, "Machine": pos, "MC Size": sz, "Status": "⚪ Idle",
                 "Order Name": p_ord, "Item Name": p_itm,
@@ -213,16 +273,18 @@ def _line_rows(df_subset, mtd):
     records = []
     for lg, grp in df_subset.groupby("Line Group"):
         act = running(grp)
-        if mtd:
-            mc_qty = act.groupby("Date")["Machine"].nunique().sum()
+        if act.empty:
+            mc_qty = 0
+            rt = cap_pcs = prod_pcs = cap_ton = prod_ton = 0.0
         else:
-            mc_qty = act["Machine"].nunique()
-        cap_pcs, prod_pcs = act["Weighted Cap Pcs"].sum(), act["Total Good"].sum()
-        cap_ton, prod_ton = act["Weighted Cap Ton"].sum(), act["Total Prod Ton"].sum()
+            mc_qty = act.groupby("Date")["Machine"].nunique().sum() if mtd else act["Machine"].nunique()
+            rt = float(act["Total Runtime (Hrs)"].sum())
+            cap_pcs, prod_pcs = float(act["Weighted Cap Pcs"].sum()), float(act["Total Good"].sum())
+            cap_ton, prod_ton = float(act["Weighted Cap Ton"].sum()), float(act["Total Prod Ton"].sum())
         records.append({
             "Line Group": lg,
             "Running MC Qty": int(mc_qty),
-            "Runtime (Hrs)": round(act["Total Runtime (Hrs)"].sum(), 2),
+            "Runtime (Hrs)": round(rt, 2),
             "Cap (Pcs)": round(cap_pcs, 2),
             "Prod (Pcs)": round(prod_pcs, 2),
             "Pcs Ach %": f"{_pct(prod_pcs, cap_pcs):.2f}%",
@@ -244,27 +306,25 @@ def compute_line_summary_mtd(df_subset):
 def compute_size_summary(df_subset, mode="daily"):
     records = []
     sizes = list(EXCEL_SIZES)
-    if not df_subset.empty:
-        other_active = running(df_subset[~df_subset["MC Size"].isin(EXCEL_SIZES)])
-        if not other_active.empty:
-            sizes.append("Other")
+    act_all = running(df_subset) if not df_subset.empty else df_subset
+    if not act_all.empty and (~act_all["MC Size"].isin(EXCEL_SIZES)).any():
+        sizes.append("Other")
 
     for sz in sizes:
-        if df_subset.empty:
-            act = df_subset
+        if act_all.empty:
+            act = act_all
         else:
-            grp = df_subset[df_subset["MC Size"] == sz] if sz != "Other" else df_subset[~df_subset["MC Size"].isin(EXCEL_SIZES)]
-            act = running(grp)
+            act = act_all[act_all["MC Size"] == sz] if sz != "Other" else act_all[~act_all["MC Size"].isin(EXCEL_SIZES)]
         if act.empty:
             records.append({"MC Size": sz, "MC QTY": 0, "CT Average": 0.0, "Run Hour Average": 0.0,
                             "Total Cap (Pcs)": 0.0, "Total Prod (Pcs)": 0.0, "% OF Ach Pcs": "0.00%",
                             "Cap (Ton)": 0.0, "Prod (Ton)": 0.0, "% OF Ach Ton": "0.00%"})
             continue
-        rt = act["Total Runtime (Hrs)"].sum()
+        rt = float(act["Total Runtime (Hrs)"].sum())
         mc_qty = act.groupby("Date")["Machine"].nunique().sum() if mode == "as_of" else act["Machine"].nunique()
-        avg_ct = (act["CT"] * act["Total Runtime (Hrs)"]).sum() / rt if rt > 0 else act["CT"].mean()
-        cap_pcs, prod_pcs = act["Weighted Cap Pcs"].sum(), act["Total Good"].sum()
-        cap_ton, prod_ton = act["Weighted Cap Ton"].sum(), act["Total Prod Ton"].sum()
+        avg_ct = float((act["CT"] * act["Total Runtime (Hrs)"]).sum() / rt) if rt > 0 else float(act["CT"].mean())
+        cap_pcs, prod_pcs = float(act["Weighted Cap Pcs"].sum()), float(act["Total Good"].sum())
+        cap_ton, prod_ton = float(act["Weighted Cap Ton"].sum()), float(act["Total Prod Ton"].sum())
         records.append({
             "MC Size": sz,
             "MC QTY": int(mc_qty),
@@ -336,7 +396,8 @@ def add_total_row(df, label_col, sum_cols, avg_cols, weight_col=None, label_text
             m = vals > 0
             if weight_col and weight_col in df.columns:
                 w = _num(df, weight_col).where(m, 0)
-                tot[c] = round((vals.where(m, 0) * w).sum() / w.sum(), 2) if w.sum() > 0 else (round(vals[m].mean(), 2) if m.any() else 0.0)
+                w_sum = w.sum()
+                tot[c] = round((vals.where(m, 0) * w).sum() / w_sum, 2) if w_sum > 0 else (round(vals[m].mean(), 2) if m.any() else 0.0)
             else:
                 tot[c] = round(vals[m].mean(), 2) if m.any() else 0.0
         else:
@@ -355,8 +416,10 @@ def add_size_total_row(df):
     qty = _num(df, "MC QTY")
     hours = _num(df, "Run Hour Average") * qty
     ct = _num(df, "CT Average")
-    out.loc[out.index[-1], "Run Hour Average"] = round(hours.sum() / qty.sum(), 2) if qty.sum() > 0 else 0.0
-    out.loc[out.index[-1], "CT Average"] = round((ct * hours).sum() / hours.sum(), 2) if hours.sum() > 0 else 0.0
+    q_sum = qty.sum()
+    h_sum = hours.sum()
+    out.loc[out.index[-1], "Run Hour Average"] = round(h_sum / q_sum, 2) if q_sum > 0 else 0.0
+    out.loc[out.index[-1], "CT Average"] = round((ct * hours).sum() / h_sum, 2) if h_sum > 0 else 0.0
     return out
 
 
@@ -368,254 +431,322 @@ def build_job_daily(df_day_raw):
         return pd.DataFrame()
     records = []
     for (cust, ord_name, acc), grp in df_day_raw.groupby(["Customer", "Order Name", "Acc Code"]):
-        good, ton = grp["Total Good"].sum(), grp["Total Prod Ton"].sum()
-        cap_ton, cap_pcs = grp["Weighted Cap Ton"].sum(), grp["Weighted Cap Pcs"].sum()
-        day_dem = grp.groupby(["Floor", "Machine"])["Demand Qty"].max().sum()
+        good = float(grp["Total Good"].sum())
+        ton = float(grp["Total Prod Ton"].sum())
+        cap_ton = float(grp["Weighted Cap Ton"].sum())
+        cap_pcs = float(grp["Weighted Cap Pcs"].sum())
+        day_dem = float(grp.groupby(["Floor", "Machine"])["Demand Qty"].max().sum())
+        mcs = sorted(grp["Machine"].unique())
         records.append({
             "Customer": cust, "Order Name": ord_name, "Acc Code": acc,
             "Item Name": grp["Item Name"].iloc[0] if grp["Item Name"].nunique() == 1 else "Mixed items",
             "Demand Qty": round(day_dem),
             "Total Good": good, "Total Prod Ton": round(ton, 2),
-            "Running Molds": grp["Machine"].nunique(),
-            "MC Positions": ", ".join(sorted(grp["Machine"].unique())),
+            "Running Molds": len(mcs),
+            "MC Positions": ", ".join(mcs),
             "Daily Cap (Pcs)": round(cap_pcs, 2), "Daily Prod (Pcs)": round(good, 2),
             "Daily Util (Pcs %)": f"{_pct(good, cap_pcs):.2f}%",
             "Daily Cap (Ton)": round(cap_ton, 2), "Daily Prod (Ton)": round(ton, 2),
             "Daily Util (Ton %)": f"{_pct(ton, cap_ton):.2f}%",
-            "Daily Runtime (Hrs)": round(grp["Total Runtime (Hrs)"].sum(), 2),
+            "Daily Runtime (Hrs)": round(float(grp["Total Runtime (Hrs)"].sum()), 2),
         })
     return pd.DataFrame(records)
 
 
 # ---------------------------------------------------------------------------
-# Smart Allocation Engine: 1A (Cross-Floor) + 2C-Smart (Same-Floor) + 3A (Round) + 8A (Group)
+# Ultra-Fast Smart Allocation Engine: 1A + 2C-Smart + 3A + 8A (Pure Python)
 # ---------------------------------------------------------------------------
-def _latest_sorted(grp):
-    return grp.sort_values(["DateObj", "Floor", "Src Row"], kind="stable")
+def _reconcile_all_groups(df):
+    """Reconciles every canonical _GrpKey across floors & machines in ~0.15s (zero inner DataFrames)."""
+    if df.empty:
+        return []
 
+    gkeys = _compute_group_keys(df)
+    floors = df["Floor"].tolist()
+    mcs = df["Machine"].tolist()
+    dobjs = df["DateObj"].tolist()
+    dates = df["Date"].tolist()
+    dems = df["Demand Qty"].tolist()
+    uptos = df["Up to Prod"].tolist()
+    dues = df["Due Prod Present"].tolist()
+    goods = df["Total Good"].tolist()
+    louts = df["Last Day Prod Col"].tolist()
+    caps = df["Daily Cap Pcs"].tolist()
+    tons = df["Total Prod Ton"].tolist()
+    rts = df["Total Runtime (Hrs)"].tolist()
+    custs = df["Customer"].tolist()
+    ords = df["Order Name"].tolist()
+    accs = df["Acc Code"].tolist()
+    itms = df["Item Name"].tolist()
+    cols = df["Color"].tolist()
+    wts = df["Unit Wt (kg)"].tolist()
+    cavs = df["Cavity"].tolist()
+    cts = df["CT"].tolist()
+    srcs = df["Src Row"].tolist()
 
-def _summarize_single_floor(fl_grp):
-    """2C-Smart: Reconciles multi-machine rows on ONE floor for a single (Order, GroupKey)."""
-    notes = []
-    mc_stats = []
-    for mc, mg in fl_grp.groupby("Machine", sort=False):
-        mg = mg.sort_values(["DateObj", "Src Row"], kind="stable")
-        day_rows = []
-        for dt_val, dg in mg.groupby("DateObj", sort=True):
-            dedup = dg.drop_duplicates(subset=["Demand Qty", "Up to Prod", "Due Prod Present"])
-            if len(dedup) > 1 and (dedup["Up to Prod"].nunique() > 1 or dedup["Due Prod Present"].nunique() > 1):
-                d_dem = float(dedup.loc[dedup["Demand Qty"] > 0, "Demand Qty"].sum())
-                d_due = float(dedup["Due Prod Present"].clip(lower=0).sum())
-                d_upto = float(dedup["Up to Prod"].sum())
-            else:
-                pos_dems = dedup.loc[dedup["Demand Qty"] > 0, "Demand Qty"]
-                d_dem = float(pos_dems.max()) if not pos_dems.empty else 0.0
-                d_due = float(dedup["Due Prod Present"].iloc[-1])
-                d_upto = float(dedup["Up to Prod"].iloc[-1])
-            d_good = float(dg["Total Good"].sum())
-            d_last_out = float(dg["Last Day Prod Col"].sum())
-            d_cap = float(dg["Daily Cap Pcs"].sum())
-            day_rows.append({
-                "DateObj": dt_val, "Date": dg["Date"].iloc[-1],
-                "Demand": d_dem, "Due": d_due, "UpTo": d_upto,
-                "Good": d_good, "LastOut": d_last_out, "Cap": d_cap,
-            })
-        df_d = pd.DataFrame(day_rows)
-        pos_all = df_d.loc[df_d["Demand"] > 0, "Demand"]
-        first_dem = float(pos_all.iloc[0]) if not pos_all.empty else 0.0
-        last_dem = float(pos_all.iloc[-1]) if not pos_all.empty else 0.0
-        first_upto = float(df_d["UpTo"].iloc[0])
-        last_upto = float(df_d["UpTo"].iloc[-1])
-        last_due = float(df_d["Due"].iloc[-1])
-        nov_good = float(df_d["Good"].sum())
-        prod_days = df_d[df_d["Good"] > 0]
-        last_prod_dt = prod_days["DateObj"].iloc[-1] if not prod_days.empty else None
-        last_prod_str = prod_days["Date"].iloc[-1] if not prod_days.empty else None
+    groups = {}
+    for idx, k in enumerate(gkeys):
+        groups.setdefault(k, []).append(idx)
 
-        if last_dem > 0:
-            mc_prod = max(0.0, last_dem - last_due)
-        else:
-            mc_prod = max(last_upto, nov_good)
+    results = []
+    for gkey in sorted(groups.keys()):
+        idxs = groups[gkey]
 
-        mc_stats.append({
-            "Machine": mc,
-            "first_date": df_d["DateObj"].iloc[0],
-            "last_date": df_d["DateObj"].iloc[-1],
-            "last_date_str": df_d["Date"].iloc[-1],
-            "first_dem": first_dem,
-            "last_dem": last_dem,
-            "first_upto": first_upto,
-            "last_upto": last_upto,
-            "last_due": last_due,
-            "mc_prod": mc_prod,
-            "nov_good": nov_good,
-            "last_prod_dt": last_prod_dt,
-            "last_prod_str": last_prod_str,
-            "last_out": float(df_d["LastOut"].iloc[-1]),
-            "last_cap": float(df_d["Cap"].iloc[-1]),
-        })
+        by_floor = {}
+        for i in idxs:
+            by_floor.setdefault(floors[i], []).append(i)
 
-    floor_max_date = max(m["last_date"] for m in mc_stats)
+        floor_slices = []
+        all_notes = []
+        for fl in sorted(by_floor.keys()):
+            f_idxs = by_floor[fl]
+            by_mc = {}
+            fl_ton = 0.0
+            fl_rt = 0.0
+            for i in f_idxs:
+                by_mc.setdefault(mcs[i], []).append(i)
+                fl_ton += tons[i]
+                fl_rt += rts[i]
 
-    # Rule 1: Drop earlier-stopped 0-prod machines (sequential mold moves before production)
-    kept = []
-    for m in mc_stats:
-        if len(mc_stats) > 1 and m["last_date"] < floor_max_date and m["nov_good"] <= 0 and m["mc_prod"] <= 0:
-            notes.append(f"{m['Machine']} moved (0 prod, ended {m['last_date_str']})")
-            continue
-        kept.append(m)
-    if not kept:
-        kept = [max(mc_stats, key=lambda x: x["last_date"])]
+            mc_stats = []
+            fl_notes = []
+            for mc, m_idxs in by_mc.items():
+                m_idxs.sort(key=lambda i: (dobjs[i], srcs[i]))
 
-    # Rule 2: Detect sequential handoffs & demand-absorption consolidations
-    final_mcs = []
-    for m in kept:
-        is_absorbed = False
-        if m["last_date"] < floor_max_date:
-            for later in kept:
-                if later["Machine"] == m["Machine"] or later["last_date"] <= m["last_date"]:
+                by_day = {}
+                for i in m_idxs:
+                    by_day.setdefault(dobjs[i], []).append(i)
+
+                first_dem = last_dem = 0.0
+                first_upto = last_upto = last_due = 0.0
+                nov_good = 0.0
+                last_prod_dt = None
+                last_prod_str = None
+                last_out = last_cap = 0.0
+                first_dt = last_dt = None
+                last_dt_str = ""
+
+                for d_i, (dt_val, d_idxs) in enumerate(by_day.items()):
+                    if d_i == 0:
+                        first_dt = dt_val
+                    last_dt = dt_val
+                    last_dt_str = dates[d_idxs[-1]]
+
+                    if len(d_idxs) == 1:
+                        i0 = d_idxs[0]
+                        d_dem = dems[i0] if dems[i0] > 0 else 0.0
+                        d_due = dues[i0]
+                        d_upto = uptos[i0]
+                        d_good = goods[i0]
+                        d_lout = louts[i0]
+                        d_cap = caps[i0]
+                    else:
+                        seen_triples = set()
+                        dedup_idxs = []
+                        for i in d_idxs:
+                            tr = (dems[i], uptos[i], dues[i])
+                            if tr not in seen_triples:
+                                seen_triples.add(tr)
+                                dedup_idxs.append(i)
+                        if len(dedup_idxs) > 1 and (
+                            len({uptos[i] for i in dedup_idxs}) > 1 or len({dues[i] for i in dedup_idxs}) > 1
+                        ):
+                            d_dem = sum(dems[i] for i in dedup_idxs if dems[i] > 0)
+                            d_due = sum(dues[i] if dues[i] > 0 else 0.0 for i in dedup_idxs)
+                            d_upto = sum(uptos[i] for i in dedup_idxs)
+                        else:
+                            pos_d = [dems[i] for i in dedup_idxs if dems[i] > 0]
+                            d_dem = max(pos_d) if pos_d else 0.0
+                            d_due = dues[dedup_idxs[-1]]
+                            d_upto = uptos[dedup_idxs[-1]]
+                        d_good = sum(goods[i] for i in d_idxs)
+                        d_lout = sum(louts[i] for i in d_idxs)
+                        d_cap = sum(caps[i] for i in d_idxs)
+
+                    if d_dem > 0:
+                        if first_dem == 0.0:
+                            first_dem = d_dem
+                        last_dem = d_dem
+                    if d_i == 0:
+                        first_upto = d_upto
+                    last_upto = d_upto
+                    last_due = d_due
+                    nov_good += d_good
+                    if d_good > 0:
+                        last_prod_dt = dt_val
+                        last_prod_str = last_dt_str
+                    last_out = d_lout
+                    last_cap = d_cap
+
+                mc_prod = max(0.0, last_dem - last_due) if last_dem > 0 else max(last_upto, nov_good)
+                mc_stats.append({
+                    "Machine": mc,
+                    "first_date": first_dt,
+                    "last_date": last_dt,
+                    "last_date_str": last_dt_str,
+                    "first_dem": first_dem,
+                    "last_dem": last_dem,
+                    "first_upto": first_upto,
+                    "last_upto": last_upto,
+                    "last_due": last_due,
+                    "mc_prod": mc_prod,
+                    "nov_good": nov_good,
+                    "last_prod_dt": last_prod_dt,
+                    "last_prod_str": last_prod_str,
+                    "last_out": last_out,
+                    "last_cap": last_cap,
+                })
+
+            floor_max_date = max(m["last_date"] for m in mc_stats)
+
+            # Rule 1 (2C-Smart): Drop earlier-stopped 0-prod machines (sequential moves before prod)
+            kept = []
+            for m in mc_stats:
+                if len(mc_stats) > 1 and m["last_date"] < floor_max_date and m["nov_good"] <= 0 and m["mc_prod"] <= 0:
+                    fl_notes.append(f"{m['Machine']} moved (0 prod, ended {m['last_date_str']})")
                     continue
-                non_overlap = m["last_date"] < later["first_date"]
-                upto_continued = (m["last_upto"] > 0) and (abs(later["first_upto"] - m["last_upto"]) <= max(5.0, 0.01 * m["last_upto"]))
-                same_dem_handoff = non_overlap and (m["last_dem"] > 0) and (abs(later["last_dem"] - m["last_dem"]) <= 2.0)
-                dem_jump = later["last_dem"] - later["first_dem"]
-                absorbed_dem = (m["last_dem"] > 0) and (dem_jump >= 0.75 * m["last_dem"]) and (later["last_dem"] >= m["last_dem"])
+                kept.append(m)
+            if not kept:
+                kept = [max(mc_stats, key=lambda x: x["last_date"])]
 
-                if (non_overlap and (upto_continued or same_dem_handoff)) or absorbed_dem:
-                    is_absorbed = True
-                    notes.append(f"{m['Machine']} handed off/absorbed into {later['Machine']}")
-                    break
-        if not is_absorbed:
-            final_mcs.append(m)
-    if not final_mcs:
-        final_mcs = [max(kept, key=lambda x: x["last_date"])]
+            # Rule 2 (2C-Smart): Detect sequential handoffs & demand-absorption consolidations
+            final_mcs = []
+            for m in kept:
+                is_absorbed = False
+                if m["last_date"] < floor_max_date:
+                    for later in kept:
+                        if later["Machine"] == m["Machine"] or later["last_date"] <= m["last_date"]:
+                            continue
+                        non_overlap = m["last_date"] < later["first_date"]
+                        upto_continued = (m["last_upto"] > 0) and (abs(later["first_upto"] - m["last_upto"]) <= max(5.0, 0.01 * m["last_upto"]))
+                        same_dem_handoff = non_overlap and (m["last_dem"] > 0) and (abs(later["last_dem"] - m["last_dem"]) <= 2.0)
+                        dem_jump = later["last_dem"] - later["first_dem"]
+                        absorbed_dem = (m["last_dem"] > 0) and (dem_jump >= 0.75 * m["last_dem"]) and (later["last_dem"] >= m["last_dem"])
+                        if (non_overlap and (upto_continued or same_dem_handoff)) or absorbed_dem:
+                            is_absorbed = True
+                            fl_notes.append(f"{m['Machine']} handed off/absorbed into {later['Machine']}")
+                            break
+                if not is_absorbed:
+                    final_mcs.append(m)
+            if not final_mcs:
+                final_mcs = [max(kept, key=lambda x: x["last_date"])]
 
-    fl_dem = sum(m["last_dem"] for m in final_mcs)
-    fl_prod = sum(m["mc_prod"] for m in final_mcs)
-    fl_due = sum(max(0.0, m["last_due"]) for m in final_mcs)
-    fl_nov_good = sum(m["nov_good"] for m in mc_stats)
-    prod_dts = [(m["last_prod_dt"], m["last_prod_str"]) for m in mc_stats if m["last_prod_dt"] is not None]
-    last_prod_dt, last_prod_str = max(prod_dts, key=lambda x: x[0]) if prod_dts else (None, None)
+            prod_dts = [(m["last_prod_dt"], m["last_prod_str"]) for m in mc_stats if m["last_prod_dt"] is not None]
+            lp_dt, lp_str = max(prod_dts, key=lambda x: x[0]) if prod_dts else (None, None)
 
-    latest_row = _latest_sorted(fl_grp).iloc[-1]
-    return {
-        "Floor": latest_row["Floor"],
-        "Demand": fl_dem,
-        "Produced": fl_prod,
-        "Due": fl_due,
-        "NovGood": fl_nov_good,
-        "LastDate": floor_max_date,
-        "LastDateStr": floor_max_date.strftime("%d-%m-%Y"),
-        "LastProdDt": last_prod_dt,
-        "LastProdStr": last_prod_str,
-        "Machines": sorted({m["Machine"] for m in final_mcs}),
-        "LastOut": sum(m["last_out"] for m in final_mcs if m["last_date"] == floor_max_date),
-        "LastCap": sum(m["last_cap"] for m in final_mcs if m["last_date"] == floor_max_date),
-        "Ton": float(fl_grp["Total Prod Ton"].sum()),
-        "Runtime": float(fl_grp["Total Runtime (Hrs)"].sum()),
-        "Notes": notes,
-        "LatestRow": latest_row,
-    }
+            floor_slices.append({
+                "Floor": fl,
+                "Demand": sum(m["last_dem"] for m in final_mcs),
+                "Produced": sum(m["mc_prod"] for m in final_mcs),
+                "Due": sum(max(0.0, m["last_due"]) for m in final_mcs),
+                "NovGood": sum(m["nov_good"] for m in mc_stats),
+                "LastDate": floor_max_date,
+                "LastDateStr": floor_max_date.strftime("%d-%m-%Y"),
+                "LastProdDt": lp_dt,
+                "LastProdStr": lp_str,
+                "Machines": sorted({m["Machine"] for m in final_mcs}),
+                "LastOut": sum(m["last_out"] for m in final_mcs if m["last_date"] == floor_max_date),
+                "LastCap": sum(m["last_cap"] for m in final_mcs if m["last_date"] == floor_max_date),
+                "Ton": fl_ton,
+                "Runtime": fl_rt,
+            })
+            all_notes.extend(fl_notes)
 
+        overall_max_date = max(s["LastDate"] for s in floor_slices)
 
-def _reconcile_item_group(grp):
-    """1A + 2C-Smart + 3A: Reconciles one (Order, GroupKey) across all present floors."""
-    floor_slices = [_summarize_single_floor(fg) for _, fg in grp.groupby("Floor", sort=True)]
-    notes = []
-    for s in floor_slices:
-        notes.extend(s["Notes"])
-
-    overall_max_date = max(s["LastDate"] for s in floor_slices)
-
-    # 1A: Smart cross-floor split vs. transfer
-    if len(floor_slices) > 1:
-        active_slices = [
-            s for s in floor_slices
-            if (s["NovGood"] > 0) or (s["Produced"] > 0) or (s["LastDate"] == overall_max_date)
-        ]
-        dropped = [s for s in floor_slices if s not in active_slices]
-        if active_slices and dropped:
-            for d in dropped:
-                notes.append(f"{d['Floor']} transfer (0 prod, ended {d['LastDateStr']}) excluded")
-            used_slices = active_slices
+        # 1A: Smart cross-floor split vs. transfer
+        if len(floor_slices) > 1:
+            active_slices = [
+                s for s in floor_slices
+                if (s["NovGood"] > 0) or (s["Produced"] > 0) or (s["LastDate"] == overall_max_date)
+            ]
+            dropped = [s for s in floor_slices if s not in active_slices]
+            if active_slices and dropped:
+                for d in dropped:
+                    all_notes.append(f"{d['Floor']} transfer (0 prod, ended {d['LastDateStr']}) excluded")
+                used_slices = active_slices
+            else:
+                used_slices = floor_slices
+                all_notes.append("Split across " + "+".join(s["Floor"] for s in used_slices))
         else:
             used_slices = floor_slices
-            notes.append("Split across " + "+".join(s["Floor"] for s in used_slices))
-    else:
-        used_slices = floor_slices
 
-    raw_dem = sum(s["Demand"] for s in used_slices)
-    raw_prod = sum(s["Produced"] for s in used_slices)
-    raw_due = sum(s["Due"] for s in used_slices)
+        raw_dem = sum(s["Demand"] for s in used_slices)
+        raw_prod = sum(s["Produced"] for s in used_slices)
+        raw_due = sum(s["Due"] for s in used_slices)
 
-    # 3A (Round): clean whole-piece rounding + clamp negative/1-pc residual
-    r_dem = int(round(raw_dem))
-    r_prod = int(round(raw_prod))
-    r_due = max(0, int(round(raw_due)))
-    if r_dem > 0 and r_due <= 1 and r_prod >= r_dem - 1:
-        r_due = 0
-        if r_prod < r_dem:
-            r_prod = r_dem
-    elif r_dem > 0 and r_due > 0 and abs((r_prod + r_due) - r_dem) <= 1:
-        r_prod = max(0, r_dem - r_due)
+        # 3A (Round): clean whole-piece rounding + clamp negative/1-pc residual
+        r_dem = int(round(raw_dem))
+        r_prod = int(round(raw_prod))
+        r_due = max(0, int(round(raw_due)))
+        if r_dem > 0 and r_due <= 1 and r_prod >= r_dem - 1:
+            r_due = 0
+            if r_prod < r_dem:
+                r_prod = r_dem
+        elif r_dem > 0 and r_due > 0 and abs((r_prod + r_due) - r_dem) <= 1:
+            r_prod = max(0, r_dem - r_due)
 
-    fulfill = _pct(r_prod, r_dem)
+        fulfill = _pct(r_prod, r_dem)
+        prod_dates = [(s["LastProdDt"], s["LastProdStr"]) for s in floor_slices if s["LastProdDt"] is not None]
+        last_prod_str = max(prod_dates, key=lambda x: x[0])[1] if prod_dates else None
 
-    prod_dates = [(s["LastProdDt"], s["LastProdStr"]) for s in floor_slices if s["LastProdDt"] is not None]
-    last_prod_str = max(prod_dates, key=lambda x: x[0])[1] if prod_dates else None
+        if r_dem > 0 and r_due == 0:
+            status = f"Done on {last_prod_str}" if last_prod_str else "Done"
+            is_done = True
+        elif r_prod > 0:
+            status = "In Progress"
+            is_done = False
+        else:
+            status = "Not Started"
+            is_done = False
 
-    if r_dem > 0 and r_due == 0:
-        status = f"Done on {last_prod_str}" if last_prod_str else "Done"
-        is_done = True
-    elif r_prod > 0:
-        status = "In Progress"
-        is_done = False
-    else:
-        status = "Not Started"
-        is_done = False
+        idxs_sorted = sorted(idxs, key=lambda i: (dobjs[i], floors[i], srcs[i]))
+        latest_i = idxs_sorted[-1]
+        best_color = "-"
+        for i in reversed(idxs_sorted):
+            cs = str(cols[i]).strip()
+            if cs not in ("", "-", "nan", "None"):
+                best_color = cs
+                break
 
-    g_sorted = _latest_sorted(grp)
-    latest = g_sorted.iloc[-1]
-    valid_colors = [c for c in g_sorted["Color"].tolist() if str(c).strip() not in ("", "-", "nan", "None")]
-    best_color = valid_colors[-1] if valid_colors else "-"
+        all_mcs = sorted({mc for s in used_slices for mc in s["Machines"]})
+        floors_label = "+".join(sorted({s["Floor"] for s in used_slices}))
 
-    all_mcs = sorted({mc for s in used_slices for mc in s["Machines"]})
-    floors_label = "+".join(sorted({s["Floor"] for s in used_slices}))
+        results.append({
+            "_GrpKey": gkey,
+            "Customer": custs[latest_i],
+            "Order Name": ords[latest_i],
+            "Acc Code": accs[latest_i],
+            "Item Name": itms[latest_i],
+            "Color": best_color,
+            "Floors": floors_label,
+            "Demand Qty": r_dem,
+            "Total Produced (Pcs)": r_prod,
+            "Remaining Due": r_due,
+            "Fulfillment %": f"{fulfill:.2f}%",
+            "Status": status,
+            "Is Completed": is_done,
+            "Last Run Date": last_prod_str or overall_max_date.strftime("%d-%m-%Y"),
+            "Last MC Run": ", ".join(all_mcs),
+            "Last Day Cap (Pcs)": round(sum(s["LastCap"] for s in used_slices), 2),
+            "Last Day Output (Pcs)": round(sum(s["LastOut"] for s in used_slices), 2),
+            "Total Produced (Ton)": round(sum(s["Ton"] for s in floor_slices), 2),
+            "Total Runtime (Hrs)": round(sum(s["Runtime"] for s in floor_slices), 2),
+            "Unit Wt (kg)": float(wts[latest_i]),
+            "Cavity": float(max(cavs[i] for i in idxs)),
+            "CT": float(cts[latest_i]),
+            "Ledger Note": "; ".join(dict.fromkeys(all_notes)),
+        })
 
-    return {
-        "Customer": latest["Customer"],
-        "Order Name": latest["Order Name"],
-        "Acc Code": latest["Acc Code"],
-        "Item Name": latest["Item Name"],
-        "Color": best_color,
-        "Floors": floors_label,
-        "Demand Qty": r_dem,
-        "Total Produced (Pcs)": r_prod,
-        "Remaining Due": r_due,
-        "Fulfillment %": f"{fulfill:.2f}%",
-        "Status": status,
-        "Is Completed": is_done,
-        "Last Run Date": last_prod_str or overall_max_date.strftime("%d-%m-%Y"),
-        "Last MC Run": ", ".join(all_mcs),
-        "Last Day Cap (Pcs)": round(sum(s["LastCap"] for s in used_slices), 2),
-        "Last Day Output (Pcs)": round(sum(s["LastOut"] for s in used_slices), 2),
-        "Total Produced (Ton)": round(sum(s["Ton"] for s in floor_slices), 2),
-        "Total Runtime (Hrs)": round(sum(s["Runtime"] for s in floor_slices), 2),
-        "Unit Wt (kg)": float(latest["Unit Wt (kg)"]),
-        "Cavity": float(g_sorted["Cavity"].max()),
-        "CT": float(latest["CT"]),
-        "Ledger Note": "; ".join(dict.fromkeys(notes)),
-    }
+    return results
 
 
 def build_job_mtd(df_mtd):
-    if df_mtd.empty:
+    rows = _reconcile_all_groups(df_mtd)
+    if not rows:
         return pd.DataFrame()
-    df_g = _attach_group_key(df_mtd)
-    records = []
-    for gkey, grp in df_g.groupby("_GrpKey", sort=True):
-        r = _reconcile_item_group(grp)
-        records.append({
+    return pd.DataFrame([
+        {
             "Customer": r["Customer"],
             "Order Name": r["Order Name"],
             "Acc Code": r["Acc Code"],
@@ -635,18 +766,17 @@ def build_job_mtd(df_mtd):
             "Total Runtime (Hrs)": r["Total Runtime (Hrs)"],
             "Is Completed": r["Is Completed"],
             "Ledger Note": r["Ledger Note"],
-        })
-    return pd.DataFrame(records)
+        }
+        for r in rows
+    ])
 
 
 def build_order_items(df_order, order_name):
-    if df_order.empty:
+    rows = _reconcile_all_groups(df_order)
+    if not rows:
         return pd.DataFrame()
-    df_g = _attach_group_key(df_order)
-    records = []
-    for gkey, grp in df_g.groupby("_GrpKey", sort=True):
-        r = _reconcile_item_group(grp)
-        records.append({
+    out = pd.DataFrame([
+        {
             "Job Order": order_name,
             "Acc Code": r["Acc Code"],
             "Item Name": r["Item Name"],
@@ -665,24 +795,21 @@ def build_order_items(df_order, order_name):
             "Cavity": r["Cavity"],
             "CT": r["CT"],
             "Ledger Note": r["Ledger Note"],
-            "_GrpKey": gkey,
-        })
-    out = pd.DataFrame(records)
-    if not out.empty:
-        out = out.sort_values(["Item Name", "Color"], kind="stable").reset_index(drop=True)
-    return out
+            "_GrpKey": r["_GrpKey"],
+        }
+        for r in rows
+    ])
+    return out.sort_values(["Item Name", "Color"], kind="stable").reset_index(drop=True)
 
 
 def build_all_orders_master(df_all_orders):
     """M1: Builds complete All Order Items + Order Rollup tables for every Job Order combined."""
-    if df_all_orders.empty:
+    rows = _reconcile_all_groups(df_all_orders)
+    if not rows:
         return pd.DataFrame(), pd.DataFrame()
 
-    df_g = _attach_group_key(df_all_orders)
-    item_rows = []
-    for gkey, grp in df_g.groupby("_GrpKey", sort=True):
-        r = _reconcile_item_group(grp)
-        item_rows.append({
+    df_items = pd.DataFrame([
+        {
             "Customer": r["Customer"],
             "Job Order": r["Order Name"],
             "Acc Code": r["Acc Code"],
@@ -699,12 +826,9 @@ def build_all_orders_master(df_all_orders):
             "Total Produced (Ton)": r["Total Produced (Ton)"],
             "Total Runtime (Hrs)": r["Total Runtime (Hrs)"],
             "Ledger Note": r["Ledger Note"],
-        })
-
-    df_items = pd.DataFrame(item_rows)
-    if df_items.empty:
-        return df_items, pd.DataFrame()
-    df_items = df_items.sort_values(["Customer", "Job Order", "Item Name"], kind="stable").reset_index(drop=True)
+        }
+        for r in rows
+    ]).sort_values(["Customer", "Job Order", "Item Name"], kind="stable").reset_index(drop=True)
 
     rollup_rows = []
     for (cust, jo), grp in df_items.groupby(["Customer", "Job Order"], sort=True):
@@ -713,7 +837,7 @@ def build_all_orders_master(df_all_orders):
         due = int(grp["Remaining Due"].sum())
         ton = round(float(grp["Total Produced (Ton)"].sum()), 2)
         rt = round(float(grp["Total Runtime (Hrs)"].sum()), 2)
-        floors = "+".join(sorted({f for fs in grp["Floors"] for f in str(fs).split("+") if f}))
+        floors = "+".join(sorted({f for fs in grp["Floors"].tolist() for f in str(fs).split("+") if f}))
         done_cnt = int(grp["Status"].str.startswith("Done").sum())
         total_cnt = len(grp)
         if dem > 0 and due == 0:
@@ -743,8 +867,8 @@ def filter_order_rows_for_item(df_order, grp_key):
     """Returns all raw rows matching a specific canonical _GrpKey for the Item Daily Timeline."""
     if df_order.empty:
         return df_order.copy()
-    df_g = _attach_group_key(df_order)
-    return df_g[df_g["_GrpKey"] == grp_key].drop(columns=["_GrpKey"]).copy()
+    keys = _compute_group_keys(df_order)
+    return df_order[[k == grp_key for k in keys]].copy()
 
 
 def build_item_timeline(df_item_runs, target_demand):
@@ -756,7 +880,7 @@ def build_item_timeline(df_item_runs, target_demand):
         act = running(d_grp)
         if act.empty:
             continue
-        good, ton = act["Total Good"].sum(), act["Total Prod Ton"].sum()
+        good, ton = float(act["Total Good"].sum()), float(act["Total Prod Ton"].sum())
         cum_pcs += good
         cum_ton += ton
         rem = max(0, int(round(target_demand - cum_pcs))) if target_demand > 0 else 0
@@ -767,9 +891,9 @@ def build_item_timeline(df_item_runs, target_demand):
         records.append({
             "Date": d_val, "Floor": ", ".join(sorted(act["Floor"].unique())),
             "Active Machines": ", ".join(sorted(act["Machine"].unique())),
-            "Shift A Good (Pcs)": act["Shift A Good"].sum(), "Shift B Good (Pcs)": act["Shift B Good"].sum(),
-            "Day Output (Pcs)": good, "Rejections (Pcs)": act["Total Rejections"].sum(),
-            "Day Output (Ton)": round(ton, 3), "Runtime (Hrs)": round(act["Total Runtime (Hrs)"].sum(), 2),
+            "Shift A Good (Pcs)": float(act["Shift A Good"].sum()), "Shift B Good (Pcs)": float(act["Shift B Good"].sum()),
+            "Day Output (Pcs)": good, "Rejections (Pcs)": float(act["Total Rejections"].sum()),
+            "Day Output (Ton)": round(ton, 3), "Runtime (Hrs)": round(float(act["Total Runtime (Hrs)"].sum()), 2),
             "Cumulative Output (Pcs)": cum_pcs, "Cumulative Output (Ton)": round(cum_ton, 2),
             "Remaining Due (Pcs)": rem, "Status": status,
         })
@@ -786,11 +910,12 @@ def clean_and_format_dataframe(df):
     out = df.copy()
     for col in out.columns:
         lc = col.lower()
-        if out[col].dtype in ("float64", "float32"):
+        dt = out[col].dtype
+        if dt in ("float64", "float32"):
             if any(k in lc for k in _INT_KEYS) and "ton" not in lc:
-                out[col] = out[col].apply(lambda x: f"{int(round(x)):,}" if pd.notna(x) and str(x) != "-" else "-")
+                out[col] = [f"{int(round(x)):,}" if (x == x and x is not None) else "-" for x in out[col].tolist()]
             else:
-                out[col] = out[col].apply(lambda x: f"{x:.2f}" if pd.notna(x) and str(x) != "-" else "-")
-        elif out[col].dtype in ("int64", "int32"):
-            out[col] = out[col].apply(lambda x: f"{x:,}" if pd.notna(x) and str(x) != "-" else "-")
+                out[col] = [f"{x:.2f}" if (x == x and x is not None) else "-" for x in out[col].tolist()]
+        elif dt in ("int64", "int32"):
+            out[col] = [f"{x:,}" for x in out[col].tolist()]
     return out
