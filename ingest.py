@@ -9,7 +9,7 @@ Engine priority (automatic):
 import io
 import json
 import re
-import zipfile
+import zipfile3
 import xml.etree.ElementTree as ET
 from datetime import datetime
 
@@ -782,4 +782,83 @@ def parse_floor(file_bytes, floor, year, month, last_day, corr_json="{}"):
         def _load(rec_):
             sname_ = rec_["name"]
             if cal_wb is not None:
-                raw_, _, rn_ = _calamine_sheet_to
+                raw_, _, rn_ = _calamine_sheet_to_df(cal_wb, sname_)
+            elif fast_reader is not None:
+                rows_, mcol_ = fast_reader.read_sheet_rows(sname_)
+                raw_, _, rn_ = _rows_to_df(rows_, mcol_, sname_)
+            else:
+                raw_, _, rn_ = _read_sheet_pandas(xls, sname_)
+            if raw_ is None:
+                return None, rn_
+            res_ = _process_sheet(raw_, floor, rec_["date"], sname_, corr_rows)
+            return res_, rn_
+
+        for d in range(1, last_day + 1):
+            day_recs = by_day.get(d, [])
+            date_label = datetime(year, month, d).strftime("%d-%m-%Y")
+            if not day_recs:
+                cover.append({"Floor": floor, "Day": d, "Date": date_label, "Status": "Missing", "Sheets": "-"})
+                file_issues.append({"Severity": WARN, "Category": "Missing Day", "Floor": floor, "Date": date_label, "Detail": f"No sheet found for {date_label} on {floor}"})
+                continue
+
+            date_tabs = [r for r in day_recs if r["kind"] == "date"]
+            var_tabs = [r for r in day_recs if r["kind"] == "variant"]
+            chosen = date_tabs[0] if date_tabs else var_tabs[0]
+
+            if len(date_tabs) > 1:
+                extra = ", ".join(str(r["name"]).strip() for r in date_tabs[1:])
+                file_issues.append({"Severity": WARN, "Category": "Duplicate Date Tab", "Floor": floor, "Date": date_label, "Detail": f"Using '{str(chosen['name']).strip()}'; extra same-date tab(s): {extra}"})
+            if not date_tabs and var_tabs:
+                file_issues.append({"Severity": INFO, "Category": "Variant Tab", "Floor": floor, "Date": date_label, "Detail": f"Using variant tab '{str(chosen['name']).strip()}' for {date_label}"})
+
+            for vr in var_tabs:
+                sheet_rows.append({"Floor": floor, "Sheet": str(vr["name"]).strip(), "Status": "Variant Date Tab", "Note": f"Mapped to {date_label}"})
+
+            res, rnotes = _load(chosen)
+            for sev, cat, msg in rnotes:
+                file_issues.append({"Severity": sev, "Category": cat, "Floor": floor, "Date": date_label, "Detail": msg})
+
+            if res is None:
+                cover.append({"Floor": floor, "Day": d, "Date": date_label, "Status": "Parse Error", "Sheets": str(chosen["name"]).strip()})
+                sheet_rows.append({"Floor": floor, "Sheet": str(chosen["name"]).strip(), "Status": "Error (Not Read)", "Note": "; ".join(m for _, _, m in rnotes) or "Could not parse sheet"})
+                continue
+
+            records.append(res["rec"])
+            row_issues.extend(res["issues"])
+            matches.extend(res["matches"])
+            recons.append(res["recon"])
+            cover.append({"Floor": floor, "Day": d, "Date": date_label, "Status": "OK", "Sheets": str(chosen["name"]).strip()})
+            sheet_rows.append({"Floor": floor, "Sheet": str(chosen["name"]).strip(), "Status": "Loaded", "Note": f"{len(res['rec'])} row(s)"})
+
+        for r in scan:
+            if r["kind"] == "quarantined":
+                sheet_rows.append({"Floor": floor, "Sheet": str(r["name"]).strip(), "Status": "Quarantined", "Note": "Excluded non-production tab pattern"})
+            elif r["kind"] == "non_date":
+                sheet_rows.append({"Floor": floor, "Sheet": str(r["name"]).strip(), "Status": "Non-Date Tab", "Note": "Ignored"})
+
+        df_rec = pd.concat(records, ignore_index=True) if records else pd.DataFrame()
+        return {
+            "records": df_rec,
+            "file_issues": file_issues,
+            "row_issues": row_issues,
+            "matches": matches,
+            "recons": recons,
+            "cover": cover,
+            "sheets": sheet_rows,
+        }
+    finally:
+        if fast_reader is not None:
+            try:
+                fast_reader.close()
+            except Exception:
+                pass
+        if cal_wb is not None:
+            try:
+                cal_wb.close()
+            except Exception:
+                pass
+        if xls is not None:
+            try:
+                xls.close()
+            except Exception:
+                pass
