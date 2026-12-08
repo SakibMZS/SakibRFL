@@ -9,7 +9,7 @@ Engine priority (automatic):
 import io
 import json
 import re
-import zipfile3
+import zipfile
 import xml.etree.ElementTree as ET
 from datetime import datetime
 
