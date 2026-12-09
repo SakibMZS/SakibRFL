@@ -790,45 +790,55 @@ def parse_floor(file_bytes, floor, year, month, last_day, corr_json="{}"):
                 raw_, _, rn_ = _read_sheet_pandas(xls, sname_)
             if raw_ is None:
                 return None, rn_
-            res_ = _process_sheet(raw_, floor, rec_["date"], sname_, corr_rows)
-            return res_, rn_
+            res_dict, proc_notes = _process_sheet(raw_, floor, rec_["date"], sname_, corr_rows)
+            return res_dict, (rn_ + proc_notes)
 
         for d in range(1, last_day + 1):
             day_recs = by_day.get(d, [])
             date_label = datetime(year, month, d).strftime("%d-%m-%Y")
             if not day_recs:
-                cover.append({"Floor": floor, "Day": d, "Date": date_label, "Status": "Missing", "Sheets": "-"})
-                file_issues.append({"Severity": WARN, "Category": "Missing Day", "Floor": floor, "Date": date_label, "Detail": f"No sheet found for {date_label} on {floor}"})
+                cover.append({"Floor": floor, "Date": date_label, "Sheet Used": "-", "Status": "Missing", "Entries": 0, "Good Pcs": 0.0})
                 continue
 
-            date_tabs = [r for r in day_recs if r["kind"] == "date"]
-            var_tabs = [r for r in day_recs if r["kind"] == "variant"]
-            chosen = date_tabs[0] if date_tabs else var_tabs[0]
+            cands = sorted(day_recs, key=lambda r: (len(r["rkey"]), r["pos"]))
+            loaded_res = None
+            used = None
+            last_err = None
 
-            if len(date_tabs) > 1:
-                extra = ", ".join(str(r["name"]).strip() for r in date_tabs[1:])
-                file_issues.append({"Severity": WARN, "Category": "Duplicate Date Tab", "Floor": floor, "Date": date_label, "Detail": f"Using '{str(chosen['name']).strip()}'; extra same-date tab(s): {extra}"})
-            if not date_tabs and var_tabs:
-                file_issues.append({"Severity": INFO, "Category": "Variant Tab", "Floor": floor, "Date": date_label, "Detail": f"Using variant tab '{str(chosen['name']).strip()}' for {date_label}"})
+            for idx_c, cand in enumerate(cands):
+                try:
+                    res_dict, rnotes = _load(cand)
+                except Exception as e:
+                    last_err = str(e)
+                    sheet_rows.append({"Floor": floor, "Sheet": str(cand["name"]).strip(), "Status": "Unreadable", "Note": f"Excel read error: {e}"})
+                    continue
 
-            for vr in var_tabs:
-                sheet_rows.append({"Floor": floor, "Sheet": str(vr["name"]).strip(), "Status": "Variant Date Tab", "Note": f"Mapped to {date_label}"})
+                if res_dict is None:
+                    last_err = rnotes[-1][2] if rnotes else "Could not parse sheet"
+                    sheet_rows.append({"Floor": floor, "Sheet": str(cand["name"]).strip(), "Status": "Unreadable", "Note": last_err})
+                    continue
 
-            res, rnotes = _load(chosen)
-            for sev, cat, msg in rnotes:
-                file_issues.append({"Severity": sev, "Category": cat, "Floor": floor, "Date": date_label, "Detail": msg})
+                loaded_res = res_dict
+                used = cand
+                note_txt = "; ".join(n[2] for n in rnotes) if rnotes else "Clean read"
+                sheet_rows.append({"Floor": floor, "Sheet": str(cand["name"]).strip(), "Status": "Used", "Note": note_txt})
+                for dup in cands[idx_c + 1:]:
+                    sheet_rows.append({"Floor": floor, "Sheet": str(dup["name"]).strip(), "Status": "Skipped Duplicate", "Note": f"Clean primary tab '{str(cand['name']).strip()}' used for {date_label}"})
+                break
 
-            if res is None:
-                cover.append({"Floor": floor, "Day": d, "Date": date_label, "Status": "Parse Error", "Sheets": str(chosen["name"]).strip()})
-                sheet_rows.append({"Floor": floor, "Sheet": str(chosen["name"]).strip(), "Status": "Error (Not Read)", "Note": "; ".join(m for _, _, m in rnotes) or "Could not parse sheet"})
+            if loaded_res is None:
+                uname = str(cands[0]["name"]).strip()
+                cover.append({"Floor": floor, "Date": date_label, "Sheet Used": uname, "Status": "Unreadable", "Entries": 0, "Good Pcs": 0.0})
+                file_issues.append({"Severity": ERROR, "Category": "Sheet Read", "Floor": floor, "Date": date_label, "Detail": f"Tab '{uname}' could not be read: {last_err}"})
                 continue
 
-            records.append(res["rec"])
-            row_issues.extend(res["issues"])
-            matches.extend(res["matches"])
-            recons.append(res["recon"])
-            cover.append({"Floor": floor, "Day": d, "Date": date_label, "Status": "OK", "Sheets": str(chosen["name"]).strip()})
-            sheet_rows.append({"Floor": floor, "Sheet": str(chosen["name"]).strip(), "Status": "Loaded", "Note": f"{len(res['rec'])} row(s)"})
+            records.append(loaded_res["rec"])
+            row_issues.extend(loaded_res["issues"])
+            matches.extend(loaded_res["matches"])
+            recons.append(loaded_res["recon"])
+            r_df = loaded_res["rec"]
+            active_cnt = int(((r_df["Total Good"] > 0) | (r_df["Total Rejections"] > 0) | (r_df["Total Runtime (Hrs)"] > 0)).sum())
+            cover.append({"Floor": floor, "Date": date_label, "Sheet Used": str(used["name"]).strip(), "Status": "OK", "Entries": active_cnt, "Good Pcs": float(loaded_res["recon"]["Final Good"])})
 
         for r in scan:
             if r["kind"] == "quarantined":
@@ -837,14 +847,17 @@ def parse_floor(file_bytes, floor, year, month, last_day, corr_json="{}"):
                 sheet_rows.append({"Floor": floor, "Sheet": str(r["name"]).strip(), "Status": "Non-Date Tab", "Note": "Ignored"})
 
         df_rec = pd.concat(records, ignore_index=True) if records else pd.DataFrame()
+        if not df_rec.empty:
+            df_rec = _add_weighted_capacity(df_rec)
+
         return {
             "records": df_rec,
-            "file_issues": file_issues,
-            "row_issues": row_issues,
-            "matches": matches,
-            "recons": recons,
-            "cover": cover,
-            "sheets": sheet_rows,
+            "row_issues": pd.DataFrame(row_issues),
+            "file_issues": pd.DataFrame(file_issues),
+            "sheets": pd.DataFrame(sheet_rows),
+            "coverage": pd.DataFrame(cover),
+            "recon": pd.DataFrame(recons),
+            "matches": pd.DataFrame(matches),
         }
     finally:
         if fast_reader is not None:
@@ -862,3 +875,50 @@ def parse_floor(file_bytes, floor, year, month, last_day, corr_json="{}"):
                 xls.close()
             except Exception:
                 pass
+
+
+def _add_weighted_capacity(df):
+    df["Helper"] = df["Floor"].astype(str) + "|" + df["Machine"].astype(str) + "|" + df["Date"].astype(str)
+    s_col = df["Shift A Runtime"].fillna(0)
+    t_col = df["Shift B Runtime"].fillna(0)
+    k_col = df["STD Cap/Shift"].fillna(0)
+    sum_s = df.groupby("Helper")["Shift A Runtime"].transform("sum")
+    sum_t = df.groupby("Helper")["Shift B Runtime"].transform("sum")
+    cap_a = np.where(sum_s > 0, np.where(sum_s > 12.01, k_col * (s_col > 0).astype(float), k_col * (s_col / sum_s.where(sum_s > 0, 1))), 0.0)
+    cap_b = np.where(sum_t > 0, np.where(sum_t > 12.01, k_col * (t_col > 0).astype(float), k_col * (t_col / sum_t.where(sum_t > 0, 1))), 0.0)
+    df["Weighted Cap Pcs"] = cap_a + cap_b
+    df["Weighted Cap Ton"] = df["Weighted Cap Pcs"] * df["Unit Wt (kg)"] / 1000.0
+    df["Daily Cap Pcs"] = df["Weighted Cap Pcs"]
+    df["Daily Cap Ton"] = df["Weighted Cap Ton"]
+    return df
+
+
+def build_health(results, period, corr_json="{}"):
+    corr = json.loads(corr_json) if corr_json else {}
+    reviewed = corr.get("reviewed", {})
+    rows = [r["row_issues"] for r in results.values() if not r["row_issues"].empty]
+    ri = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame(columns=["Key", "Severity", "Category", "Floor", "Date", "Sheet", "Src Row", "Machine", "Order", "Item", "Detail"])
+    if not ri.empty:
+        sig = ri.groupby("Key")["Category"].apply(lambda s: ";".join(sorted(set(s))))
+        ri["Status"] = [("Reviewed" if reviewed.get(k) == sig[k] else "Open") for k in ri["Key"]]
+        ri["Row Signature"] = ri["Key"].map(sig)
+    else:
+        ri["Status"], ri["Row Signature"] = [], []
+
+    fi_parts = [r["file_issues"] for r in results.values() if not r["file_issues"].empty]
+    fi = pd.concat(fi_parts, ignore_index=True) if fi_parts else pd.DataFrame(columns=["Severity", "Category", "Floor", "Date", "Detail"])
+    cov = pd.concat([r["coverage"] for r in results.values() if not r["coverage"].empty], ignore_index=True) if any(not r["coverage"].empty for r in results.values()) else pd.DataFrame()
+    rc = pd.concat([r["recon"] for r in results.values() if not r["recon"].empty], ignore_index=True) if any(not r["recon"].empty for r in results.values()) else pd.DataFrame()
+    sh = pd.concat([r["sheets"] for r in results.values() if not r["sheets"].empty], ignore_index=True) if any(not r["sheets"].empty for r in results.values()) else pd.DataFrame()
+    mt = pd.DataFrame(columns=["Floor", "Raw", "Master", "Rows", "Days"])
+
+    open_ri = ri[(ri["Status"] == "Open") & ri["Severity"].isin([ERROR, WARN])] if not ri.empty else ri
+    fi_act = fi[fi["Severity"].isin([ERROR, WARN])] if not fi.empty else fi
+    counts = {
+        "errors": int((open_ri["Severity"] == ERROR).sum() if not open_ri.empty else 0) + int((fi_act["Severity"] == ERROR).sum() if not fi_act.empty else 0),
+        "warnings": int((open_ri["Severity"] == WARN).sum() if not open_ri.empty else 0) + int((fi_act["Severity"] == WARN).sum() if not fi_act.empty else 0),
+        "reviewed": int(((ri["Status"] == "Reviewed") & ri["Severity"].isin([ERROR, WARN])).sum()) if not ri.empty else 0,
+        "rows_flagged": int(open_ri["Key"].nunique()) if not open_ri.empty else 0,
+    }
+    counts["open"] = counts["errors"] + counts["warnings"]
+    return {"row_issues": ri, "file_issues": fi, "coverage": cov, "recon": rc, "sheets": sh, "matches": mt, "counts": counts, "period": period}
